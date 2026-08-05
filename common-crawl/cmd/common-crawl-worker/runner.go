@@ -1,0 +1,362 @@
+// runner.go — executing one claimed job.
+//
+// Each job type is a sequence of pipeline stages. Progress and log lines are
+// written back to common_crawl_job and common_crawl_job_log as they happen,
+// because that is what the Admin panel tails — a job that reports nothing for
+// four minutes is indistinguishable from a hung one.
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"gosearchtools/common-crawl/jobstore"
+	"gosearchtools/common-crawl/pipeline"
+)
+
+// progressWriteInterval throttles counter writes. A download reporting every
+// segment would be one write per file; this keeps it to one every few seconds
+// while still looking live in the UI.
+const progressWriteInterval = 3 * time.Second
+
+// runJob executes a claimed job to completion, failure, or cancellation.
+func (c *worker) runJob(ctx context.Context, job *jobstore.Job) {
+	jobCtx, cancel := context.WithCancel(ctx)
+
+	c.mu.Lock()
+	c.state = jobstore.WorkerBusy
+	c.currentJob = job.ID
+	c.currentStage = ""
+	c.cancelCurrent = cancel
+	c.mu.Unlock()
+
+	defer func() {
+		cancel()
+		c.mu.Lock()
+		c.cancelCurrent = nil
+		c.mu.Unlock()
+	}()
+
+	if err := c.store.Heartbeat(jobCtx, c.workerID, jobstore.WorkerBusy, job.ID); err == nil {
+		c.noteDBWrite()
+	}
+
+	c.logger.Printf("job %d: %s %s", job.ID, job.JobType, job.Domain)
+	lg := c.jobLogger(jobCtx, job.ID)
+	lg.Log(pipeline.LevelInfo, "", fmt.Sprintf("starting %s for %s", job.JobType, job.Domain))
+
+	var err error
+	switch job.JobType {
+	case jobstore.TypeProbe:
+		err = c.runProbeJob(jobCtx, job, lg)
+	case jobstore.TypeImport:
+		err = c.runImportJob(jobCtx, job, lg)
+	case jobstore.TypeRetopic:
+		err = c.runRetopicJob(jobCtx, job, lg)
+	default:
+		err = fmt.Errorf("unknown job type %q", job.JobType)
+	}
+
+	// A cancelled job is not a failed one, and must not be reported as such.
+	if errors.Is(err, context.Canceled) || jobCtx.Err() != nil {
+		lg.Log(pipeline.LevelWarn, "", "job cancelled")
+		if err := c.store.MarkCancelled(context.Background(), job.ID); err != nil {
+			c.logger.Printf("job %d: could not mark cancelled: %v", job.ID, err)
+		}
+		c.logger.Printf("job %d: cancelled", job.ID)
+		return
+	}
+
+	if err != nil {
+		lg.Log(pipeline.LevelError, "", err.Error())
+		if ferr := c.store.Fail(context.Background(), job.ID, firstLine(err.Error())); ferr != nil {
+			c.logger.Printf("job %d: could not mark failed: %v", job.ID, ferr)
+		}
+		c.logger.Printf("job %d: failed: %v", job.ID, err)
+		return
+	}
+
+	lg.Log(pipeline.LevelInfo, "", "finished")
+	if err := c.store.Finish(context.Background(), job.ID); err != nil {
+		c.logger.Printf("job %d: could not mark done: %v", job.ID, err)
+	}
+	c.logger.Printf("job %d: done", job.ID)
+}
+
+// ---------------------------------------------------------------------------
+// Job types
+// ---------------------------------------------------------------------------
+
+// runProbeJob answers "is this domain in Common Crawl, and roughly how big".
+// The result is written to the probe cache, so the Admin interface can answer
+// the same question instantly next time without involving a worker at all.
+func (c *worker) runProbeJob(ctx context.Context, job *jobstore.Job, lg pipeline.Logger) error {
+	c.setStage(ctx, job.ID, pipeline.StageProbe)
+
+	crawl, err := c.resolveCrawl(ctx, job, lg)
+	if err != nil {
+		return err
+	}
+
+	res, err := pipeline.Probe(ctx, c.cfg, lg, crawl, job.Domain)
+	if err != nil {
+		return err
+	}
+
+	pages := res.Pages
+	est := res.EstRecords
+	if err := c.store.UpdateCounters(ctx, job.ID, jobstore.Counters{
+		EstPages:   &pages,
+		EstRecords: &est,
+	}); err != nil {
+		c.logger.Printf("job %d: counter write failed: %v", job.ID, err)
+	}
+	c.noteDBWrite()
+
+	err = c.store.WriteProbeCache(ctx, jobstore.ProbeCacheRow{
+		CrawlID:         res.CrawlID,
+		Host:            res.Host,
+		InCrawl:         res.InCrawl,
+		Pages:           res.Pages,
+		PageSize:        res.PageSize,
+		Blocks:          res.Blocks,
+		EstRecords:      res.EstRecords,
+		SampleURL:       res.SampleURL,
+		SampleStatus:    res.SampleStatus,
+		SampleTimestamp: res.SampleTimestamp,
+		ProbeTime:       time.Now(),
+	})
+	if err != nil {
+		// The answer is already in the job row; a cache write failure costs
+		// speed next time, not correctness now.
+		lg.Log(pipeline.LevelWarn, pipeline.StageProbe, "could not cache the probe result: "+err.Error())
+	}
+	return nil
+}
+
+// runImportJob is the full pipeline: list, build the segment list, download,
+// then index.
+func (c *worker) runImportJob(ctx context.Context, job *jobstore.Job, lg pipeline.Logger) error {
+	crawl, err := c.resolveCrawl(ctx, job, lg)
+	if err != nil {
+		return err
+	}
+
+	// ---- CDX listing -----------------------------------------------------
+	c.setStage(ctx, job.ID, pipeline.StageCDXList)
+	if err := c.checkCancel(ctx, job.ID); err != nil {
+		return err
+	}
+
+	records, err := pipeline.ListCDX(ctx, c.cfg, lg, crawl, job.Domain, c.progressWriter(ctx, job.ID))
+	if err != nil {
+		return fmt.Errorf("listing the index for %s: %w", job.Domain, err)
+	}
+	n := int64(records)
+	_ = c.store.UpdateCounters(ctx, job.ID, jobstore.Counters{CDXRecords: &n})
+	c.noteDBWrite()
+
+	// ---- WARC segment list ----------------------------------------------
+	c.setStage(ctx, job.ID, pipeline.StageWARCList)
+	if err := c.checkCancel(ctx, job.ID); err != nil {
+		return err
+	}
+
+	segments, err := pipeline.BuildWARCList(ctx, c.cfg, lg, crawl, job.Domain, "")
+	if err != nil {
+		return fmt.Errorf("building the segment list for %s: %w", job.Domain, err)
+	}
+	total := len(segments)
+	_ = c.store.UpdateCounters(ctx, job.ID, jobstore.Counters{SegmentsTotal: &total})
+	c.noteDBWrite()
+
+	if total == 0 {
+		lg.Log(pipeline.LevelWarn, pipeline.StageWARCList, "no segments to download — nothing to import")
+		return nil
+	}
+
+	// ---- Download --------------------------------------------------------
+	c.setStage(ctx, job.ID, pipeline.StageDownload)
+	if err := c.checkCancel(ctx, job.ID); err != nil {
+		return err
+	}
+
+	dl, err := pipeline.DownloadSegments(ctx, c.cfg, lg, crawl, job.Domain, job.MaxSegments,
+		c.progressWriter(ctx, job.ID))
+	if err != nil {
+		return fmt.Errorf("downloading segments for %s: %w", job.Domain, err)
+	}
+	done := dl.Downloaded + dl.Skipped
+	_ = c.store.UpdateCounters(ctx, job.ID, jobstore.Counters{SegmentsDone: &done})
+	c.noteDBWrite()
+
+	if done == 0 {
+		return fmt.Errorf("no segments were downloaded for %s", job.Domain)
+	}
+
+	// ---- Ingest ----------------------------------------------------------
+	c.setStage(ctx, job.ID, pipeline.StageIngest)
+	if err := c.checkCancel(ctx, job.ID); err != nil {
+		return err
+	}
+
+	opts := pipeline.IngestOptions{Topic: job.Topic}
+	if job.Topic == "" {
+		// No explicit topic: resolve each URL through url_topic_map. A database
+		// failure here stops the job rather than mislabelling everything.
+		opts.Resolver = pipeline.NewTopicResolver(c.db)
+	}
+
+	ing, err := pipeline.IngestToSolr(ctx, c.cfg, lg, crawl, job.Domain, opts,
+		c.progressWriter(ctx, job.ID))
+
+	indexed, failed := ing.Indexed, ing.Failed
+	_ = c.store.UpdateCounters(ctx, job.ID, jobstore.Counters{
+		DocsIndexed: &indexed,
+		DocsFailed:  &failed,
+	})
+	c.noteDBWrite()
+
+	if err != nil {
+		return fmt.Errorf("indexing %s: %w", job.Domain, err)
+	}
+	return nil
+}
+
+// runRetopicJob rewrites the topic on documents already in the index.
+func (c *worker) runRetopicJob(ctx context.Context, job *jobstore.Job, lg pipeline.Logger) error {
+	c.setStage(ctx, job.ID, pipeline.StageRetopic)
+
+	if strings.TrimSpace(job.Topic) == "" {
+		return errors.New("no topic supplied for the rewrite")
+	}
+
+	res, err := pipeline.Retopic(ctx, c.cfg, lg, pipeline.RetopicOptions{
+		Host:     job.Domain,
+		NewTopic: job.Topic,
+		// Only documents that came in unlabelled are rewritten, so a topic set
+		// by hand is never clobbered by a later bulk run.
+		OnlyCurrentTopic: pipeline.NoTopic,
+	}, c.progressWriter(ctx, job.ID))
+
+	rewritten := res.Rewritten
+	_ = c.store.UpdateCounters(ctx, job.ID, jobstore.Counters{DocsIndexed: &rewritten})
+	c.noteDBWrite()
+
+	return err
+}
+
+// ---------------------------------------------------------------------------
+// Support
+// ---------------------------------------------------------------------------
+
+// resolveCrawl returns the job's crawl, resolving the latest one and writing it
+// back when the job was queued without it. Pinning it at claim time means a
+// job that runs across a Common Crawl release still uses one crawl throughout.
+func (c *worker) resolveCrawl(ctx context.Context, job *jobstore.Job, lg pipeline.Logger) (string, error) {
+	if job.CrawlID != "" {
+		return job.CrawlID, nil
+	}
+	crawl, err := pipeline.LatestCrawlID(ctx, c.cfg, lg)
+	if err != nil {
+		return "", fmt.Errorf("could not determine the latest crawl: %w", err)
+	}
+	if err := c.store.SetCrawlID(ctx, job.ID, crawl); err != nil {
+		c.logger.Printf("job %d: could not record the crawl id: %v", job.ID, err)
+	}
+	job.CrawlID = crawl
+	lg.Log(pipeline.LevelInfo, "", "using crawl "+crawl)
+	return crawl, nil
+}
+
+func (c *worker) setStage(ctx context.Context, jobID uint64, stage string) {
+	c.mu.Lock()
+	c.currentStage = stage
+	c.mu.Unlock()
+
+	if err := c.store.SetStage(ctx, jobID, stage); err != nil {
+		c.logger.Printf("job %d: could not record stage %s: %v", jobID, stage, err)
+		return
+	}
+	c.noteDBWrite()
+}
+
+// checkCancel stops a job that Admin asked to cancel while the control API was
+// unreachable. Checked at stage boundaries, which is why the API path exists
+// for anything faster.
+func (c *worker) checkCancel(ctx context.Context, jobID uint64) error {
+	cancelled, err := c.store.IsCancelRequested(ctx, jobID)
+	if err != nil {
+		// Not being able to read the flag is not a reason to abandon the job.
+		c.logger.Printf("job %d: cancel check failed: %v", jobID, err)
+		return nil
+	}
+	if cancelled {
+		return context.Canceled
+	}
+	return nil
+}
+
+// jobLogger writes pipeline log lines into common_crawl_job_log.
+func (c *worker) jobLogger(ctx context.Context, jobID uint64) pipeline.Logger {
+	return pipeline.LogFunc(func(level, stage, message string) {
+		// Always mirror to the process log — if the database is the thing that
+		// is broken, this is the only place the message survives.
+		c.logger.Printf("job %d [%s/%s] %s", jobID, level, stage, message)
+
+		// Use a detached context: a cancelled job must still be able to record
+		// why it stopped.
+		writeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		if err := c.store.AppendLog(writeCtx, jobID, level, stage, message); err != nil {
+			c.logger.Printf("job %d: log write failed: %v", jobID, err)
+			return
+		}
+		c.noteDBWrite()
+	})
+}
+
+// progressWriter turns stage progress into throttled counter writes.
+func (c *worker) progressWriter(ctx context.Context, jobID uint64) pipeline.ProgressFunc {
+	var last time.Time
+	return func(p pipeline.Progress) {
+		if time.Since(last) < progressWriteInterval {
+			return
+		}
+		last = time.Now()
+
+		var counters jobstore.Counters
+		switch p.Stage {
+		case pipeline.StageDownload:
+			done, total := p.Done, p.Total
+			counters.SegmentsDone = &done
+			counters.SegmentsTotal = &total
+		case pipeline.StageIngest, pipeline.StageRetopic:
+			done := p.Done
+			counters.DocsIndexed = &done
+		default:
+			// The listing stages report partitions, which have no counter of
+			// their own — the log line is the progress signal there.
+			return
+		}
+
+		if err := c.store.UpdateCounters(ctx, jobID, counters); err != nil {
+			c.logger.Printf("job %d: progress write failed: %v", jobID, err)
+			return
+		}
+		c.noteDBWrite()
+	}
+}
+
+// firstLine trims a multi-line error down for error_text, which is a summary
+// column — the full text is already in the log.
+func firstLine(s string) string {
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		return strings.TrimSpace(s[:i])
+	}
+	return strings.TrimSpace(s)
+}

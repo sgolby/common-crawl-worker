@@ -1,0 +1,422 @@
+// main.go — common-crawl-worker.
+//
+// A long-running worker that executes Common Crawl import jobs queued by the
+// Admin interface. It runs as `crawler` under systemd, separately from the web
+// application, so it can be moved to another machine without touching the
+// Admin deployment: it needs MySQL outbound and one inbound port, nothing more.
+//
+// The job queue in MySQL is the only contract with Admin. The HTTP control API
+// in api.go is an advisory fast-path — if Admin cannot reach it, every job still
+// runs, just at the next poll instead of immediately. Nothing about correctness
+// depends on the API being reachable.
+//
+// Environment (read from the process environment, or an --env-file):
+//
+//	DB_HOST DB_PORT DB_USER DB_PASSWORD DB_NAME   database connection
+//	COMMON_CRAWL_WORKER_ID          stable instance name, e.g. sg4-worker-1
+//	COMMON_CRAWL_API_ADDR           listen address for the control API (default :8710)
+//	COMMON_CRAWL_API_URL            how Admin should reach this worker; published to the
+//	                      worker registry. Default http://<hostname>:<port>
+//	COMMON_CRAWL_API_SECRET         shared secret required on every control API call
+//	COMMON_CRAWL_POLL_SECONDS       fallback DB poll interval (default 60)
+//	COMMON_CRAWL_HEARTBEAT_SECONDS  idle heartbeat interval (default 60)
+//	COMMON_CRAWL_URL_DUMP_DIR       CDX listing root (default $HOME/cc-url-lists)
+//	COMMON_CRAWL_WARC_DIR           downloaded segment root (default /var/warc/segments)
+//	COMMON_CRAWL_CLUSTER_IDX_DIR    cluster.idx cache (default $HOME/.cache/cc-index)
+//	SOLR_URL              default http://localhost:8983
+//	SOLR_CORE             default nutch
+//
+// The database user should be one dedicated to the worker rather than the
+// web application's. Machine traffic is then separately attributable in
+// performance_schema and the slow log, and background polling cannot skew the
+// query metrics for real users.
+package main
+
+import (
+	"context"
+	"database/sql"
+	"flag"
+	"fmt"
+	"log"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"gosearchtools/common-crawl/jobstore"
+	"gosearchtools/common-crawl/pipeline"
+	"gosearchtools/datastore"
+	mysqlstore "gosearchtools/datastore/mysql"
+
+	"github.com/joho/godotenv"
+)
+
+// version is bumped by hand, the same way appVersion in the web application is.
+const version = "v1.00.0002"
+
+// Defaults. The poll interval is deliberately long: the control API is the
+// normal way work starts, and this is only the backstop for a missed call.
+const (
+	defaultAPIAddr          = ":8710"
+	defaultPollSeconds      = 60
+	defaultHeartbeatSeconds = 60
+
+	// staleWorkerAfter is how long a worker's heartbeat may be silent before
+	// its running jobs are requeued. Three missed heartbeats.
+	staleWorkerAfter = 5 * time.Minute
+)
+
+// worker holds everything the runner and the API both need.
+type worker struct {
+	store  *jobstore.Store
+	cfg    pipeline.Config
+	db     *sql.DB
+	logger *log.Logger
+
+	workerID string
+	apiAddr  string
+	apiURL   string
+	secret   string
+
+	pollInterval      time.Duration
+	heartbeatInterval time.Duration
+
+	// wake carries advisory kicks from the control API to the claim loop. It is
+	// buffered and non-blocking: several kicks arriving at once collapse into
+	// one pass, and a kick while busy is simply dropped because the loop will
+	// look again as soon as it is free.
+	wake chan struct{}
+
+	// mu guards the fields below, which the API reads while the runner writes.
+	mu           sync.Mutex
+	state        string
+	currentJob   uint64
+	currentStage string
+	startedAt    time.Time
+	lastDBWrite  time.Time
+	draining     bool
+
+	// cancelCurrent stops the running job. Replaced on each claim.
+	cancelCurrent context.CancelFunc
+}
+
+func main() {
+	envFile := flag.String("env-file", "", "path to a file of KEY=VALUE environment settings")
+	showVersion := flag.Bool("version", false, "print the version and exit")
+	flag.Parse()
+
+	if *showVersion {
+		fmt.Println("common-crawl-worker", version)
+		return
+	}
+
+	if *envFile != "" {
+		if err := godotenv.Load(*envFile); err != nil {
+			log.Fatalf("could not read %s: %v", *envFile, err)
+		}
+	}
+
+	logger := log.New(os.Stdout, "", log.LstdFlags|log.LUTC)
+
+	c, err := newWorker(logger)
+	if err != nil {
+		logger.Fatalf("startup: %v", err)
+	}
+	defer c.db.Close()
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	info := jobstore.WorkerInfo{
+		WorkerID:     c.workerID,
+		Hostname:     hostname(),
+		PID:          os.Getpid(),
+		Version:      version,
+		APIURL:       c.apiURL,
+		PollInterval: int(c.pollInterval / time.Second),
+	}
+	if err := c.store.Register(ctx, info); err != nil {
+		logger.Fatalf("could not register in the worker table: %v", err)
+	}
+	logger.Printf("registered as %s (%s), API on %s", c.workerID, version, c.apiURL)
+
+	apiSrv := c.startAPI()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); c.runClaimLoop(ctx) }()
+	go func() { defer wg.Done(); c.runHeartbeat(ctx) }()
+
+	<-ctx.Done()
+	logger.Printf("shutdown requested, finishing current work")
+
+	// Give the API a moment to stop accepting, then let the runner unwind.
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = apiSrv.Shutdown(shutdownCtx)
+
+	wg.Wait()
+
+	// A clean stop is recorded so the dashboard can tell it from a crash.
+	if err := c.store.Shutdown(context.Background(), c.workerID); err != nil {
+		logger.Printf("could not record clean shutdown: %v", err)
+	}
+	logger.Printf("stopped")
+}
+
+func newWorker(logger *log.Logger) (*worker, error) {
+	dbCfg := datastore.MySQLFromEnv()
+	if dbCfg.Host == "" || dbCfg.Name == "" {
+		return nil, fmt.Errorf("DB_HOST and DB_NAME must be set (use --env-file to load them)")
+	}
+
+	openCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	db, err := mysqlstore.Open(openCtx, dbCfg)
+	if err != nil {
+		return nil, err
+	}
+
+	workerID := envOr("COMMON_CRAWL_WORKER_ID", "")
+	if workerID == "" {
+		// A per-host default is better than refusing to start, but it is not a
+		// substitute for naming instances when there are several on one box.
+		workerID = hostname() + "-worker"
+	}
+
+	apiAddr := envOr("COMMON_CRAWL_API_ADDR", defaultAPIAddr)
+	apiURL := envOr("COMMON_CRAWL_API_URL", "")
+	if apiURL == "" {
+		apiURL = "http://" + hostname() + portOf(apiAddr)
+	}
+
+	pipeCfg, err := pipelineConfigFromEnv()
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+
+	c := &worker{
+		store:             jobstore.New(db),
+		cfg:               pipeCfg,
+		db:                db,
+		logger:            logger,
+		workerID:          workerID,
+		apiURL:            apiURL,
+		secret:            os.Getenv("COMMON_CRAWL_API_SECRET"),
+		pollInterval:      time.Duration(envInt("COMMON_CRAWL_POLL_SECONDS", defaultPollSeconds)) * time.Second,
+		heartbeatInterval: time.Duration(envInt("COMMON_CRAWL_HEARTBEAT_SECONDS", defaultHeartbeatSeconds)) * time.Second,
+		wake:              make(chan struct{}, 1),
+		state:             jobstore.WorkerStarting,
+		startedAt:         time.Now(),
+	}
+	c.apiAddr = apiAddr
+
+	if c.secret == "" {
+		logger.Printf("WARNING: COMMON_CRAWL_API_SECRET is not set — the control API is unauthenticated. " +
+			"Bind it to a private interface or set the secret.")
+	}
+	return c, nil
+}
+
+func pipelineConfigFromEnv() (pipeline.Config, error) {
+	cfg, err := pipeline.DefaultConfig()
+	if err != nil {
+		// Only fatal if the caller also gave us no explicit directory.
+		if os.Getenv("COMMON_CRAWL_URL_DUMP_DIR") == "" {
+			return pipeline.Config{}, fmt.Errorf(
+				"could not determine a home directory for the CDX listing root; set COMMON_CRAWL_URL_DUMP_DIR: %w", err)
+		}
+		cfg = pipeline.Config{}
+	}
+
+	if v := os.Getenv("COMMON_CRAWL_URL_DUMP_DIR"); v != "" {
+		cfg.URLDumpBaseDir = v
+	}
+	if v := os.Getenv("COMMON_CRAWL_WARC_DIR"); v != "" {
+		cfg.WARCBaseDir = v
+	}
+	if v := os.Getenv("COMMON_CRAWL_CLUSTER_IDX_DIR"); v != "" {
+		cfg.ClusterIdxBaseDir = v
+	}
+	if v := os.Getenv("SOLR_URL"); v != "" {
+		cfg.SolrURL = v
+	}
+	if v := os.Getenv("SOLR_CORE"); v != "" {
+		cfg.SolrCore = v
+	}
+	if cfg.WARCBaseDir == "" {
+		cfg.WARCBaseDir = "/var/warc/segments"
+	}
+	if cfg.SolrURL == "" {
+		cfg.SolrURL = "http://localhost:8983"
+	}
+	if cfg.SolrCore == "" {
+		cfg.SolrCore = "nutch"
+	}
+	if cfg.UserAgent == "" {
+		cfg.UserAgent = pipeline.DefaultUserAgent
+	}
+	if cfg.URLDumpBaseDir == "" {
+		return cfg, fmt.Errorf("no CDX listing root: set COMMON_CRAWL_URL_DUMP_DIR")
+	}
+	return cfg, nil
+}
+
+// runClaimLoop is the worker's main loop. It waits for a kick or the poll
+// timer, then drains the queue until it is empty.
+func (c *worker) runClaimLoop(ctx context.Context) {
+	ticker := time.NewTicker(c.pollInterval)
+	defer ticker.Stop()
+
+	// One pass immediately at startup: a job queued while this worker was down
+	// should not wait for the first tick.
+	c.drainQueue(ctx)
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-c.wake:
+			c.drainQueue(ctx)
+		case <-ticker.C:
+			// The poll is also when abandoned work gets picked back up.
+			if n, err := c.store.ReclaimAbandoned(ctx, staleWorkerAfter); err != nil {
+				c.logger.Printf("reclaim check failed: %v", err)
+			} else if n > 0 {
+				c.logger.Printf("requeued %d job(s) from workers that stopped reporting", n)
+			}
+			c.drainQueue(ctx)
+		}
+	}
+}
+
+// drainQueue claims and runs jobs until the queue is empty or we are told to
+// stop.
+func (c *worker) drainQueue(ctx context.Context) {
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		if c.isDraining() {
+			return
+		}
+
+		job, err := c.store.ClaimNext(ctx, c.workerID)
+		if err != nil {
+			c.logger.Printf("claim failed: %v", err)
+			_ = c.store.SetWorkerError(ctx, c.workerID, err.Error())
+			return
+		}
+		if job == nil {
+			c.setIdle(ctx)
+			return
+		}
+
+		c.runJob(ctx, job)
+	}
+}
+
+// runHeartbeat refreshes liveness on a timer. While a job is running its
+// progress writes already prove the worker is alive, so this only writes when
+// idle — one row per worker per interval, not one per job.
+func (c *worker) runHeartbeat(ctx context.Context) {
+	ticker := time.NewTicker(c.heartbeatInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			c.mu.Lock()
+			state, job, lastWrite := c.state, c.currentJob, c.lastDBWrite
+			c.mu.Unlock()
+
+			// A recent progress write is a heartbeat. Skipping the redundant
+			// one keeps background writes rare.
+			if time.Since(lastWrite) < c.heartbeatInterval {
+				continue
+			}
+			if err := c.store.Heartbeat(ctx, c.workerID, state, job); err != nil {
+				c.logger.Printf("heartbeat failed: %v", err)
+				continue
+			}
+			c.noteDBWrite()
+		}
+	}
+}
+
+// kick is the advisory wake-up from the control API. Non-blocking on purpose.
+func (c *worker) kick() {
+	select {
+	case c.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (c *worker) setIdle(ctx context.Context) {
+	c.mu.Lock()
+	c.state = jobstore.WorkerIdle
+	c.currentJob = 0
+	c.currentStage = ""
+	c.mu.Unlock()
+	if err := c.store.Heartbeat(ctx, c.workerID, jobstore.WorkerIdle, 0); err == nil {
+		c.noteDBWrite()
+	}
+}
+
+func (c *worker) isDraining() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.draining
+}
+
+func (c *worker) noteDBWrite() {
+	c.mu.Lock()
+	c.lastDBWrite = time.Now()
+	c.mu.Unlock()
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+func hostname() string {
+	h, err := os.Hostname()
+	if err != nil || h == "" {
+		return "unknown-host"
+	}
+	return h
+}
+
+// portOf turns a listen address into the ":port" part for building a URL.
+func portOf(addr string) string {
+	if i := strings.LastIndex(addr, ":"); i >= 0 {
+		return addr[i:]
+	}
+	return ":" + addr
+}
+
+func envOr(key, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func envInt(key string, fallback int) int {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 {
+		return fallback
+	}
+	return n
+}

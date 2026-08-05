@@ -1,13 +1,13 @@
-// jobstore.go — the collector's view of the job queue.
+// jobstore.go — the worker's view of the job queue.
 //
 // This is the worker half of common_crawl_job / common_crawl_job_log /
 // common_crawl_worker / common_crawl_probe_cache. The Admin half lives in
 // web/datastore/mysql/commoncrawl.go: the two processes are in different Go
 // modules and do genuinely different things (Admin enqueues and reads, the
-// collector claims and writes progress), so they do not share code.
+// worker claims and writes progress), so they do not share code.
 //
 // Every query issued from here carries a /* worker */ comment. Combined with
-// the collector connecting as its own MySQL user, that keeps machine traffic
+// the worker connecting as its own MySQL user, that keeps machine traffic
 // separately attributable in performance_schema and the slow log, so background
 // polling cannot skew the query metrics for real users.
 package jobstore
@@ -81,7 +81,7 @@ type Job struct {
 	CreateTime time.Time
 }
 
-// Store is the collector's database access. It holds no state beyond the
+// Store is the worker's database access. It holds no state beyond the
 // handle, so it is safe to share across goroutines.
 type Store struct {
 	db *sql.DB
@@ -100,7 +100,7 @@ func (s *Store) DB() *sql.DB { return s.db }
 
 // ClaimNext takes the highest-priority queued job and marks it running.
 //
-// FOR UPDATE SKIP LOCKED is what makes several collectors safe against each
+// FOR UPDATE SKIP LOCKED is what makes several workers safe against each
 // other: a row another worker is already claiming is stepped over rather than
 // waited on. Returns nil with no error when the queue is empty.
 func (s *Store) ClaimNext(ctx context.Context, workerID string) (*Job, error) {
@@ -325,7 +325,7 @@ func (s *Store) AppendLog(ctx context.Context, jobID uint64, level, stage, messa
 // Worker registration and liveness
 // ---------------------------------------------------------------------------
 
-// WorkerInfo is what a collector publishes about itself at startup.
+// WorkerInfo is what a worker publishes about itself at startup.
 type WorkerInfo struct {
 	WorkerID     string
 	Hostname     string
@@ -335,7 +335,7 @@ type WorkerInfo struct {
 	PollInterval int
 }
 
-// Register creates or refreshes this worker's row. A restarted collector reuses
+// Register creates or refreshes this worker's row. A restarted worker reuses
 // its row rather than leaving a dead one behind, which is why worker_id is a
 // configured name and not a per-run value.
 func (s *Store) Register(ctx context.Context, info WorkerInfo) error {

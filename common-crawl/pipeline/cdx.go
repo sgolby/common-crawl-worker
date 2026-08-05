@@ -44,7 +44,7 @@ const (
 func CDXAPI(crawl string) string { return fmt.Sprintf(CDXAPITemplate, crawl) }
 
 // defaultURLDumpBaseDir returns ~/cc-url-lists. Only used by DefaultConfig — the
-// collector supplies the path explicitly, because it runs as a service account
+// worker supplies the path explicitly, because it runs as a service account
 // whose $HOME is not necessarily where the CLI tools wrote.
 func defaultURLDumpBaseDir() (string, error) {
 	home, err := os.UserHomeDir()

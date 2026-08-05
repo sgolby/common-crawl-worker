@@ -1,0 +1,232 @@
+// api.go — the worker's HTTP control API.
+//
+// This is a machine-to-machine API, not a user interface. Admin calls it to
+// start work immediately, ask what a worker is doing right now, cancel a job
+// without waiting for a stage boundary, and drain a worker before a deploy.
+//
+// It is advisory in one direction only. If Admin cannot reach a worker, every
+// job still runs — the worker's fallback DB poll picks it up. Nothing here is a
+// source of truth; the database is. That is what keeps this from being real
+// coupling, and what lets a worker move to another machine without the Admin
+// deployment changing.
+//
+// Traffic is one-directional: Admin to worker over HTTP, worker to Admin via
+// the database. A worker therefore needs MySQL outbound and one inbound port,
+// and neither side needs reconnect logic.
+//
+// Endpoints:
+//
+//	GET  /health              liveness only, touches nothing — safe to call
+//	                          when the database is the thing that is broken
+//	GET  /status              what this worker is doing, answered from memory;
+//	                          also refreshes the heartbeat row as a side effect
+//	POST /jobs/poll           "there is work, look now"
+//	POST /jobs/{id}/cancel    stop that job now rather than at the next stage
+//	POST /drain               stop claiming, finish the current job
+//	POST /resume              undo a drain
+package main
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"net/http"
+	"os"
+	"strconv"
+	"time"
+
+	"gosearchtools/common-crawl/jobstore"
+)
+
+// statusResponse is what GET /status returns. It is deliberately answerable
+// without touching the database: when a worker is alive but its MySQL path is
+// broken, this is the only way to find that out, and a heartbeat table alone
+// cannot tell that apart from a dead process.
+type statusResponse struct {
+	WorkerID     string `json:"worker_id"`
+	Version      string `json:"version"`
+	Hostname     string `json:"hostname"`
+	PID          int    `json:"pid"`
+	State        string `json:"state"`
+	Draining     bool   `json:"draining"`
+	CurrentJob   uint64 `json:"current_job_id"`
+	CurrentStage string `json:"current_stage"`
+	UptimeSecs   int64  `json:"uptime_seconds"`
+
+	// LastDBWriteSecs is how long ago this worker last wrote to MySQL. A large
+	// number here on a worker that is answering means the database path is
+	// broken, not the process.
+	LastDBWriteSecs int64 `json:"last_db_write_seconds"`
+
+	PollIntervalSecs int64 `json:"poll_interval_seconds"`
+
+	// HeartbeatWritten reports whether the side-effect heartbeat succeeded.
+	HeartbeatWritten bool   `json:"heartbeat_written"`
+	HeartbeatError   string `json:"heartbeat_error,omitempty"`
+}
+
+func (c *worker) startAPI() *http.Server {
+	mux := http.NewServeMux()
+
+	// /health is intentionally outside the auth check and touches nothing: it
+	// must stay answerable in exactly the situations where everything else is
+	// failing.
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, map[string]any{"ok": true, "worker_id": c.workerID, "version": version})
+	})
+
+	mux.HandleFunc("GET /status", c.auth(c.handleStatus))
+	mux.HandleFunc("POST /jobs/poll", c.auth(c.handlePoll))
+	mux.HandleFunc("POST /jobs/{id}/cancel", c.auth(c.handleCancel))
+	mux.HandleFunc("POST /drain", c.auth(c.handleDrain))
+	mux.HandleFunc("POST /resume", c.auth(c.handleResume))
+
+	srv := &http.Server{
+		Addr:              c.apiAddr,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+	}
+
+	go func() {
+		c.logger.Printf("control API listening on %s", c.apiAddr)
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			// A worker with no reachable API still works — it just falls back
+			// to polling. This must not be fatal.
+			c.logger.Printf("control API stopped: %v (falling back to poll-only operation)", err)
+		}
+	}()
+
+	return srv
+}
+
+// auth checks the shared secret. Constant-time compare, because this is a
+// credential check however unglamorous the endpoint.
+func (c *worker) auth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if c.secret != "" {
+			given := r.Header.Get("X-Common-Crawl-Secret")
+			if subtle.ConstantTimeCompare([]byte(given), []byte(c.secret)) != 1 {
+				http.Error(w, `{"error":"unauthorised"}`, http.StatusUnauthorized)
+				return
+			}
+		}
+		next(w, r)
+	}
+}
+
+func (c *worker) handleStatus(w http.ResponseWriter, r *http.Request) {
+	c.mu.Lock()
+	resp := statusResponse{
+		WorkerID:         c.workerID,
+		Version:          version,
+		Hostname:         hostname(),
+		PID:              pid(),
+		State:            c.state,
+		Draining:         c.draining,
+		CurrentJob:       c.currentJob,
+		CurrentStage:     c.currentStage,
+		UptimeSecs:       int64(time.Since(c.startedAt).Seconds()),
+		PollIntervalSecs: int64(c.pollInterval / time.Second),
+	}
+	if !c.lastDBWrite.IsZero() {
+		resp.LastDBWriteSecs = int64(time.Since(c.lastDBWrite).Seconds())
+	} else {
+		resp.LastDBWriteSecs = -1
+	}
+	state, job := c.state, c.currentJob
+	c.mu.Unlock()
+
+	// Asking for status also refreshes the database view. That is the point of
+	// the endpoint: after an outage you want one call that both answers now and
+	// brings the dashboard back up to date.
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+
+	if err := c.store.Heartbeat(ctx, c.workerID, state, job); err != nil {
+		resp.HeartbeatError = err.Error()
+	} else {
+		resp.HeartbeatWritten = true
+		c.noteDBWrite()
+		resp.LastDBWriteSecs = 0
+	}
+
+	writeJSON(w, resp)
+}
+
+func (c *worker) handlePoll(w http.ResponseWriter, r *http.Request) {
+	c.kick()
+	writeJSON(w, map[string]any{"ok": true, "woken": true})
+}
+
+func (c *worker) handleCancel(w http.ResponseWriter, r *http.Request) {
+	idStr := r.PathValue("id")
+	id, err := strconv.ParseUint(idStr, 10, 64)
+	if err != nil {
+		http.Error(w, `{"error":"bad job id"}`, http.StatusBadRequest)
+		return
+	}
+
+	c.mu.Lock()
+	current := c.currentJob
+	cancel := c.cancelCurrent
+	c.mu.Unlock()
+
+	if current != id || cancel == nil {
+		// Not ours. Admin will have set state='cancelling'; whichever worker
+		// holds it picks that up at its next stage boundary.
+		writeJSON(w, map[string]any{
+			"ok":      true,
+			"applied": false,
+			"reason":  "this worker is not running that job",
+		})
+		return
+	}
+
+	cancel()
+	writeJSON(w, map[string]any{"ok": true, "applied": true})
+}
+
+func (c *worker) handleDrain(w http.ResponseWriter, r *http.Request) {
+	c.mu.Lock()
+	c.draining = true
+	c.state = jobstore.WorkerDraining
+	job := c.currentJob
+	c.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	if err := c.store.Heartbeat(ctx, c.workerID, jobstore.WorkerDraining, job); err == nil {
+		c.noteDBWrite()
+	}
+
+	writeJSON(w, map[string]any{
+		"ok":                  true,
+		"draining":            true,
+		"finishing_job_id":    job,
+		"claiming_new_paused": true,
+	})
+}
+
+func (c *worker) handleResume(w http.ResponseWriter, r *http.Request) {
+	c.mu.Lock()
+	c.draining = false
+	if c.currentJob == 0 {
+		c.state = jobstore.WorkerIdle
+	}
+	c.mu.Unlock()
+
+	c.kick()
+	writeJSON(w, map[string]any{"ok": true, "draining": false})
+}
+
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		// The response is already partly written; nothing useful left to do.
+		_ = err
+	}
+}
+
+func pid() int { return os.Getpid() }

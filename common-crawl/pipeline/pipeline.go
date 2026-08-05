@@ -82,7 +82,7 @@ type Config struct {
 
 	// ClusterIdxBaseDir caches cluster.idx per crawl — roughly 250MB each, and
 	// immutable once a crawl is published. Defaults to $HOME/.cache/cc-index,
-	// the same path new-url-list-for-domain uses, so a collector running as
+	// the same path new-url-list-for-domain uses, so a worker running as
 	// `crawler` reuses a file the CLI tool has already fetched.
 	ClusterIdxBaseDir string
 
@@ -98,7 +98,7 @@ type Config struct {
 
 // DefaultConfig returns the values the CLI tools use, with URLDumpBaseDir
 // resolved from the current user's home directory. A caller that knows better
-// (the collector reads them from its environment) should override.
+// (the worker reads them from its environment) should override.
 func DefaultConfig() (Config, error) {
 	base, err := defaultURLDumpBaseDir()
 	if err != nil {
