@@ -1,0 +1,510 @@
+// jobstore.go — the collector's view of the job queue.
+//
+// This is the worker half of common_crawl_job / common_crawl_job_log /
+// common_crawl_worker / common_crawl_probe_cache. The Admin half lives in
+// web/datastore/mysql/commoncrawl.go: the two processes are in different Go
+// modules and do genuinely different things (Admin enqueues and reads, the
+// collector claims and writes progress), so they do not share code.
+//
+// Every query issued from here carries a /* worker */ comment. Combined with
+// the collector connecting as its own MySQL user, that keeps machine traffic
+// separately attributable in performance_schema and the slow log, so background
+// polling cannot skew the query metrics for real users.
+package jobstore
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"fmt"
+	"strings"
+	"time"
+)
+
+// Job states, matching common_crawl_job.state.
+const (
+	StateQueued     = "queued"
+	StateRunning    = "running"
+	StateDone       = "done"
+	StateFailed     = "failed"
+	StateCancelling = "cancelling"
+	StateCancelled  = "cancelled"
+)
+
+// Job types, matching common_crawl_job.job_type.
+const (
+	TypeProbe   = "probe"
+	TypeImport  = "import"
+	TypeRetopic = "retopic"
+)
+
+// Worker states, matching common_crawl_worker.state.
+const (
+	WorkerStarting = "starting"
+	WorkerIdle     = "idle"
+	WorkerBusy     = "busy"
+	WorkerDraining = "draining"
+	WorkerStopped  = "stopped"
+)
+
+// maxErrorText matches common_crawl_job.error_text.
+const maxErrorText = 1000
+
+// maxLogMessage matches common_crawl_job_log.message.
+const maxLogMessage = 1000
+
+// Job is one row of common_crawl_job.
+type Job struct {
+	ID          uint64
+	JobType     string
+	State       string
+	Stage       string
+	Domain      string
+	CrawlID     string
+	Topic       string
+	MaxSegments int
+	Priority    int
+
+	EstPages      int
+	EstRecords    int64
+	CDXRecords    int64
+	SegmentsTotal int
+	SegmentsDone  int
+	DocsIndexed   int
+	DocsFailed    int
+
+	ErrorText   string
+	WorkerID    string
+	RequestedBy string
+
+	CreateTime time.Time
+}
+
+// Store is the collector's database access. It holds no state beyond the
+// handle, so it is safe to share across goroutines.
+type Store struct {
+	db *sql.DB
+}
+
+// New wraps an open, verified *sql.DB.
+func New(db *sql.DB) *Store { return &Store{db: db} }
+
+// DB exposes the underlying handle for callers that need it — the topic
+// resolver takes an *sql.DB directly.
+func (s *Store) DB() *sql.DB { return s.db }
+
+// ---------------------------------------------------------------------------
+// Claiming
+// ---------------------------------------------------------------------------
+
+// ClaimNext takes the highest-priority queued job and marks it running.
+//
+// FOR UPDATE SKIP LOCKED is what makes several collectors safe against each
+// other: a row another worker is already claiming is stepped over rather than
+// waited on. Returns nil with no error when the queue is empty.
+func (s *Store) ClaimNext(ctx context.Context, workerID string) (*Job, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("claim: begin: %w", err)
+	}
+	defer tx.Rollback()
+
+	var j Job
+	var stage, crawlID, topic, requestedBy sql.NullString
+	var maxSegments sql.NullInt64
+
+	// /* worker-poll */ marks the query that runs on the idle timer, so it can
+	// be excluded from query-performance dashboards by digest.
+	err = tx.QueryRowContext(ctx, `/* worker-poll */
+		SELECT id, job_type, stage, domain, crawl_id, topic, max_segments, priority, requested_by
+		  FROM common_crawl_job
+		 WHERE state = 'queued'
+		 ORDER BY priority DESC, id
+		 LIMIT 1
+		 FOR UPDATE SKIP LOCKED`).
+		Scan(&j.ID, &j.JobType, &stage, &j.Domain, &crawlID, &topic, &maxSegments, &j.Priority, &requestedBy)
+
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("claim: select: %w", err)
+	}
+
+	j.Stage = stage.String
+	j.CrawlID = crawlID.String
+	j.Topic = topic.String
+	j.RequestedBy = requestedBy.String
+	j.MaxSegments = int(maxSegments.Int64)
+	j.State = StateRunning
+	j.WorkerID = workerID
+
+	now := time.Now()
+	_, err = tx.ExecContext(ctx, `/* worker */
+		UPDATE common_crawl_job
+		   SET state = 'running', worker_id = ?, claim_time = ?, start_time = ?, update_time = ?
+		 WHERE id = ?`,
+		workerID, now, now, now, j.ID)
+	if err != nil {
+		return nil, fmt.Errorf("claim: update: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("claim: commit: %w", err)
+	}
+	return &j, nil
+}
+
+// ---------------------------------------------------------------------------
+// Progress
+// ---------------------------------------------------------------------------
+
+// SetStage records which stage a job has reached.
+func (s *Store) SetStage(ctx context.Context, jobID uint64, stage string) error {
+	_, err := s.db.ExecContext(ctx, `/* worker */
+		UPDATE common_crawl_job SET stage = ?, update_time = ? WHERE id = ?`,
+		stage, time.Now(), jobID)
+	if err != nil {
+		return fmt.Errorf("set stage: %w", err)
+	}
+	return nil
+}
+
+// SetCrawlID writes back the crawl that was actually resolved, when the job was
+// queued without one.
+func (s *Store) SetCrawlID(ctx context.Context, jobID uint64, crawlID string) error {
+	_, err := s.db.ExecContext(ctx, `/* worker */
+		UPDATE common_crawl_job SET crawl_id = ?, update_time = ? WHERE id = ?`,
+		crawlID, time.Now(), jobID)
+	if err != nil {
+		return fmt.Errorf("set crawl id: %w", err)
+	}
+	return nil
+}
+
+// Counters carries the progress numbers a stage produces. Only the non-nil
+// fields are written, so a stage never clobbers another stage's counters.
+type Counters struct {
+	EstPages      *int
+	EstRecords    *int64
+	CDXRecords    *int64
+	SegmentsTotal *int
+	SegmentsDone  *int
+	DocsIndexed   *int
+	DocsFailed    *int
+}
+
+// UpdateCounters writes whichever counters are set. This doubles as the
+// worker's liveness signal while a job is running — see Heartbeat.
+func (s *Store) UpdateCounters(ctx context.Context, jobID uint64, c Counters) error {
+	var sets []string
+	var args []any
+
+	add := func(col string, val any) {
+		sets = append(sets, col+" = ?")
+		args = append(args, val)
+	}
+	if c.EstPages != nil {
+		add("est_pages", *c.EstPages)
+	}
+	if c.EstRecords != nil {
+		add("est_records", *c.EstRecords)
+	}
+	if c.CDXRecords != nil {
+		add("cdx_records", *c.CDXRecords)
+	}
+	if c.SegmentsTotal != nil {
+		add("segments_total", *c.SegmentsTotal)
+	}
+	if c.SegmentsDone != nil {
+		add("segments_done", *c.SegmentsDone)
+	}
+	if c.DocsIndexed != nil {
+		add("docs_indexed", *c.DocsIndexed)
+	}
+	if c.DocsFailed != nil {
+		add("docs_failed", *c.DocsFailed)
+	}
+	if len(sets) == 0 {
+		return nil
+	}
+
+	add("update_time", time.Now())
+	args = append(args, jobID)
+
+	_, err := s.db.ExecContext(ctx, `/* worker */
+		UPDATE common_crawl_job SET `+strings.Join(sets, ", ")+` WHERE id = ?`, args...)
+	if err != nil {
+		return fmt.Errorf("update counters: %w", err)
+	}
+	return nil
+}
+
+// Finish marks a job done.
+func (s *Store) Finish(ctx context.Context, jobID uint64) error {
+	now := time.Now()
+	_, err := s.db.ExecContext(ctx, `/* worker */
+		UPDATE common_crawl_job
+		   SET state = 'done', stage = NULL, finish_time = ?, update_time = ?
+		 WHERE id = ?`, now, now, jobID)
+	if err != nil {
+		return fmt.Errorf("finish job: %w", err)
+	}
+	return nil
+}
+
+// Fail marks a job failed with a short summary. Full detail belongs in the log.
+func (s *Store) Fail(ctx context.Context, jobID uint64, msg string) error {
+	if len(msg) > maxErrorText {
+		msg = msg[:maxErrorText]
+	}
+	now := time.Now()
+	_, err := s.db.ExecContext(ctx, `/* worker */
+		UPDATE common_crawl_job
+		   SET state = 'failed', error_text = ?, finish_time = ?, update_time = ?
+		 WHERE id = ?`, msg, now, now, jobID)
+	if err != nil {
+		return fmt.Errorf("fail job: %w", err)
+	}
+	return nil
+}
+
+// MarkCancelled records that a job stopped because it was asked to.
+func (s *Store) MarkCancelled(ctx context.Context, jobID uint64) error {
+	now := time.Now()
+	_, err := s.db.ExecContext(ctx, `/* worker */
+		UPDATE common_crawl_job
+		   SET state = 'cancelled', finish_time = ?, update_time = ?
+		 WHERE id = ?`, now, now, jobID)
+	if err != nil {
+		return fmt.Errorf("cancel job: %w", err)
+	}
+	return nil
+}
+
+// IsCancelRequested reports whether Admin has asked for this job to stop. The
+// runner checks it at stage boundaries, which is how a cancel takes effect when
+// the worker's HTTP API could not be reached.
+func (s *Store) IsCancelRequested(ctx context.Context, jobID uint64) (bool, error) {
+	var state string
+	err := s.db.QueryRowContext(ctx, `/* worker */
+		SELECT state FROM common_crawl_job WHERE id = ?`, jobID).Scan(&state)
+	if err != nil {
+		return false, err
+	}
+	return state == StateCancelling || state == StateCancelled, nil
+}
+
+// ---------------------------------------------------------------------------
+// Logging
+// ---------------------------------------------------------------------------
+
+// AppendLog writes one line to the job log. Log failures are reported to the
+// caller but must never abort a job — losing a progress line is not worth
+// losing a download.
+func (s *Store) AppendLog(ctx context.Context, jobID uint64, level, stage, message string) error {
+	if len(message) > maxLogMessage {
+		message = message[:maxLogMessage]
+	}
+	var stageArg any
+	if stage != "" {
+		stageArg = stage
+	}
+	_, err := s.db.ExecContext(ctx, `/* worker */
+		INSERT INTO common_crawl_job_log (job_id, level, stage, message, create_time)
+		VALUES (?, ?, ?, ?, ?)`,
+		jobID, level, stageArg, message, time.Now())
+	if err != nil {
+		return fmt.Errorf("append log: %w", err)
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// Worker registration and liveness
+// ---------------------------------------------------------------------------
+
+// WorkerInfo is what a collector publishes about itself at startup.
+type WorkerInfo struct {
+	WorkerID     string
+	Hostname     string
+	PID          int
+	Version      string
+	APIURL       string
+	PollInterval int
+}
+
+// Register creates or refreshes this worker's row. A restarted collector reuses
+// its row rather than leaving a dead one behind, which is why worker_id is a
+// configured name and not a per-run value.
+func (s *Store) Register(ctx context.Context, info WorkerInfo) error {
+	now := time.Now()
+
+	res, err := s.db.ExecContext(ctx, `/* worker */
+		UPDATE common_crawl_worker
+		   SET hostname = ?, pid = ?, version = ?, api_url = ?, state = 'starting',
+		       current_job_id = NULL, poll_interval_seconds = ?, heartbeat_time = ?,
+		       start_time = ?, last_error = NULL, update_time = ?
+		 WHERE worker_id = ?`,
+		info.Hostname, info.PID, info.Version, nullIfEmpty(info.APIURL),
+		info.PollInterval, now, now, now, info.WorkerID)
+	if err != nil {
+		return fmt.Errorf("register worker: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		return nil
+	}
+
+	_, err = s.db.ExecContext(ctx, `/* worker */
+		INSERT INTO common_crawl_worker
+		   (worker_id, hostname, pid, version, api_url, state, poll_interval_seconds,
+		    heartbeat_time, start_time, create_time, update_time)
+		VALUES (?, ?, ?, ?, ?, 'starting', ?, ?, ?, ?, ?)`,
+		info.WorkerID, info.Hostname, info.PID, info.Version, nullIfEmpty(info.APIURL),
+		info.PollInterval, now, now, now, now)
+	if err != nil {
+		return fmt.Errorf("register worker: insert: %w", err)
+	}
+	return nil
+}
+
+// Heartbeat refreshes liveness and the current state.
+//
+// While a job is running its progress writes already prove the worker is alive,
+// so the standalone heartbeat only needs to fire when idle. Keeping it to one
+// write per worker per interval — rather than one per running job — is what
+// keeps this out of the query metrics.
+func (s *Store) Heartbeat(ctx context.Context, workerID, state string, currentJobID uint64) error {
+	var jobArg any
+	if currentJobID != 0 {
+		jobArg = currentJobID
+	}
+	now := time.Now()
+	_, err := s.db.ExecContext(ctx, `/* worker */
+		UPDATE common_crawl_worker
+		   SET state = ?, current_job_id = ?, heartbeat_time = ?, update_time = ?
+		 WHERE worker_id = ?`,
+		state, jobArg, now, now, workerID)
+	if err != nil {
+		return fmt.Errorf("heartbeat: %w", err)
+	}
+	return nil
+}
+
+// SetWorkerError records a worker-level problem (not a job-level one).
+func (s *Store) SetWorkerError(ctx context.Context, workerID, msg string) error {
+	if len(msg) > 500 {
+		msg = msg[:500]
+	}
+	_, err := s.db.ExecContext(ctx, `/* worker */
+		UPDATE common_crawl_worker SET last_error = ?, update_time = ? WHERE worker_id = ?`,
+		nullIfEmpty(msg), time.Now(), workerID)
+	return err
+}
+
+// Shutdown marks a clean stop, so the dashboard can tell a planned restart from
+// a crash.
+func (s *Store) Shutdown(ctx context.Context, workerID string) error {
+	now := time.Now()
+	_, err := s.db.ExecContext(ctx, `/* worker */
+		UPDATE common_crawl_worker
+		   SET state = 'stopped', current_job_id = NULL, heartbeat_time = ?, update_time = ?
+		 WHERE worker_id = ?`, now, now, workerID)
+	return err
+}
+
+// ReclaimAbandoned requeues jobs held by workers whose heartbeat has gone
+// stale. Judging staleness from the worker row rather than a per-job column is
+// what lets one heartbeat cover every job a worker holds.
+func (s *Store) ReclaimAbandoned(ctx context.Context, staleAfter time.Duration) (int, error) {
+	cutoff := time.Now().Add(-staleAfter)
+
+	res, err := s.db.ExecContext(ctx, `/* worker */
+		UPDATE common_crawl_job j
+		  JOIN common_crawl_worker w ON w.worker_id = j.worker_id
+		   SET j.state = 'queued', j.stage = NULL, j.worker_id = NULL,
+		       j.claim_time = NULL, j.update_time = ?,
+		       j.error_text = 'requeued: the worker holding this job stopped reporting'
+		 WHERE j.state = 'running'
+		   AND (w.heartbeat_time IS NULL OR w.heartbeat_time < ?)`,
+		time.Now(), cutoff)
+	if err != nil {
+		return 0, fmt.Errorf("reclaim abandoned: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
+}
+
+// ---------------------------------------------------------------------------
+// Probe cache
+// ---------------------------------------------------------------------------
+
+// ProbeCacheRow is a cached probe result.
+type ProbeCacheRow struct {
+	CrawlID         string
+	Host            string
+	InCrawl         bool
+	Pages           int
+	PageSize        int
+	Blocks          int
+	EstRecords      int64
+	SampleURL       string
+	SampleStatus    string
+	SampleTimestamp string
+	ProbeTime       time.Time
+}
+
+// ProbeKey is the lookup key convention for common_crawl_probe_cache: SHA-256
+// of "<crawl_id>|<host>". Defined here and in the Admin store; both must agree.
+func ProbeKey(crawlID, host string) string {
+	return sha256Hex(crawlID + "|" + host)
+}
+
+// WriteProbeCache records a probe result. A published crawl is immutable, so an
+// existing row for the same crawl and host is refreshed rather than duplicated.
+func (s *Store) WriteProbeCache(ctx context.Context, row ProbeCacheRow) error {
+	key := ProbeKey(row.CrawlID, row.Host)
+	now := time.Now()
+
+	res, err := s.db.ExecContext(ctx, `/* worker */
+		UPDATE common_crawl_probe_cache
+		   SET in_crawl = ?, pages = ?, page_size = ?, blocks = ?, est_records = ?,
+		       sample_url = ?, sample_status = ?, sample_timestamp = ?,
+		       probe_time = ?, update_time = ?
+		 WHERE probe_key = ?`,
+		row.InCrawl, row.Pages, row.PageSize, row.Blocks, row.EstRecords,
+		nullIfEmpty(row.SampleURL), nullIfEmpty(row.SampleStatus), nullIfEmpty(row.SampleTimestamp),
+		row.ProbeTime, now, key)
+	if err != nil {
+		return fmt.Errorf("probe cache: update: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		return nil
+	}
+
+	_, err = s.db.ExecContext(ctx, `/* worker */
+		INSERT INTO common_crawl_probe_cache
+		   (probe_key, crawl_id, host, in_crawl, pages, page_size, blocks, est_records,
+		    sample_url, sample_status, sample_timestamp, probe_time, create_time, update_time)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		key, row.CrawlID, row.Host, row.InCrawl, row.Pages, row.PageSize, row.Blocks,
+		row.EstRecords, nullIfEmpty(row.SampleURL), nullIfEmpty(row.SampleStatus),
+		nullIfEmpty(row.SampleTimestamp), row.ProbeTime, now, now)
+	if err != nil {
+		return fmt.Errorf("probe cache: insert: %w", err)
+	}
+	return nil
+}
+
+func sha256Hex(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+func nullIfEmpty(s string) any {
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	return s
+}
