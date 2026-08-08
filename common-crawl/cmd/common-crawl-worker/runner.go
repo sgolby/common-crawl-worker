@@ -54,6 +54,8 @@ func (c *worker) runJob(ctx context.Context, job *jobstore.Job) {
 		err = c.runProbeJob(jobCtx, job, lg)
 	case jobstore.TypeImport:
 		err = c.runImportJob(jobCtx, job, lg)
+	case jobstore.TypeImportURL:
+		err = c.runImportURLJob(jobCtx, job, lg)
 	case jobstore.TypeRetopic:
 		err = c.runRetopicJob(jobCtx, job, lg)
 	default:
@@ -94,14 +96,22 @@ func (c *worker) runJob(ctx context.Context, job *jobstore.Job) {
 // The result is written to the probe cache, so the Admin interface can answer
 // the same question instantly next time without involving a worker at all.
 func (c *worker) runProbeJob(ctx context.Context, job *jobstore.Job, lg pipeline.Logger) error {
-	c.setStage(ctx, job.ID, pipeline.StageProbe)
-
 	crawl, err := c.resolveCrawl(ctx, job, lg)
 	if err != nil {
 		return err
 	}
+	return c.probeAndCache(ctx, job, lg, crawl, job.Domain)
+}
 
-	res, err := pipeline.Probe(ctx, c.cfg, lg, crawl, job.Domain)
+// probeAndCache runs a Common Crawl probe for host, writes it to
+// common_crawl_probe_cache, and records the estimate counters on job. Used by
+// every job type that touches Common Crawl, so a domain is never collected
+// without also landing in the probe cache. Returns an error (aborting the
+// caller) if the probe finds the domain is not present in the crawl.
+func (c *worker) probeAndCache(ctx context.Context, job *jobstore.Job, lg pipeline.Logger, crawl, host string) error {
+	c.setStage(ctx, job.ID, pipeline.StageProbe)
+
+	res, err := pipeline.Probe(ctx, c.cfg, lg, crawl, host)
 	if err != nil {
 		return err
 	}
@@ -116,7 +126,7 @@ func (c *worker) runProbeJob(ctx context.Context, job *jobstore.Job, lg pipeline
 	}
 	c.noteDBWrite()
 
-	err = c.store.WriteProbeCache(ctx, jobstore.ProbeCacheRow{
+	if err := c.store.WriteProbeCache(ctx, jobstore.ProbeCacheRow{
 		CrawlID:         res.CrawlID,
 		Host:            res.Host,
 		InCrawl:         res.InCrawl,
@@ -128,20 +138,27 @@ func (c *worker) runProbeJob(ctx context.Context, job *jobstore.Job, lg pipeline
 		SampleStatus:    res.SampleStatus,
 		SampleTimestamp: res.SampleTimestamp,
 		ProbeTime:       time.Now(),
-	})
-	if err != nil {
+	}); err != nil {
 		// The answer is already in the job row; a cache write failure costs
 		// speed next time, not correctness now.
 		lg.Log(pipeline.LevelWarn, pipeline.StageProbe, "could not cache the probe result: "+err.Error())
 	}
+
+	if !res.InCrawl {
+		return fmt.Errorf("%s is not present in %s", res.Host, res.CrawlID)
+	}
 	return nil
 }
 
-// runImportJob is the full pipeline: list, build the segment list, download,
-// then index.
+// runImportJob is the full pipeline: probe, list, build the segment list,
+// download, then index.
 func (c *worker) runImportJob(ctx context.Context, job *jobstore.Job, lg pipeline.Logger) error {
 	crawl, err := c.resolveCrawl(ctx, job, lg)
 	if err != nil {
+		return err
+	}
+
+	if err := c.probeAndCache(ctx, job, lg, crawl, job.Domain); err != nil {
 		return err
 	}
 
@@ -222,6 +239,77 @@ func (c *worker) runImportJob(ctx context.Context, job *jobstore.Job, lg pipelin
 
 	if err != nil {
 		return fmt.Errorf("indexing %s: %w", job.Domain, err)
+	}
+	return nil
+}
+
+// runImportURLJob collects a single exact URL: CDX lookup, one segment
+// download, one document ingested. job.Domain is the normalised host (used for
+// the WARC directory layout and topic resolution); job.URL is the exact page.
+func (c *worker) runImportURLJob(ctx context.Context, job *jobstore.Job, lg pipeline.Logger) error {
+	crawl, err := c.resolveCrawl(ctx, job, lg)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(job.URL) == "" {
+		return errors.New("no URL supplied for import_url")
+	}
+
+	if err := c.probeAndCache(ctx, job, lg, crawl, job.Domain); err != nil {
+		return err
+	}
+
+	// ---- CDX lookup -------------------------------------------------------
+	c.setStage(ctx, job.ID, pipeline.StageCDXList)
+	if err := c.checkCancel(ctx, job.ID); err != nil {
+		return err
+	}
+
+	seg, err := pipeline.ListCDXForURL(ctx, c.cfg, lg, crawl, job.URL)
+	if err != nil {
+		return fmt.Errorf("looking up %s: %w", job.URL, err)
+	}
+	n := int64(1)
+	_ = c.store.UpdateCounters(ctx, job.ID, jobstore.Counters{CDXRecords: &n})
+	c.noteDBWrite()
+
+	// ---- Download ----------------------------------------------------------
+	c.setStage(ctx, job.ID, pipeline.StageDownload)
+	if err := c.checkCancel(ctx, job.ID); err != nil {
+		return err
+	}
+
+	path, err := pipeline.DownloadOneSegment(ctx, c.cfg, lg, crawl, job.Domain, seg)
+	if err != nil {
+		return fmt.Errorf("downloading %s: %w", job.URL, err)
+	}
+	one := 1
+	_ = c.store.UpdateCounters(ctx, job.ID, jobstore.Counters{SegmentsTotal: &one, SegmentsDone: &one})
+	c.noteDBWrite()
+
+	// ---- Ingest --------------------------------------------------------------
+	c.setStage(ctx, job.ID, pipeline.StageIngest)
+	if err := c.checkCancel(ctx, job.ID); err != nil {
+		return err
+	}
+
+	opts := pipeline.IngestOptions{Topic: job.Topic}
+	if job.Topic == "" {
+		opts.Resolver = pipeline.NewTopicResolver(c.db)
+	}
+
+	ingestErr := pipeline.IngestOneSegment(ctx, c.cfg, lg, path, opts)
+	indexed, failed := 0, 0
+	if ingestErr != nil {
+		failed = 1
+	} else {
+		indexed = 1
+	}
+	_ = c.store.UpdateCounters(ctx, job.ID, jobstore.Counters{DocsIndexed: &indexed, DocsFailed: &failed})
+	c.noteDBWrite()
+
+	if ingestErr != nil {
+		return fmt.Errorf("indexing %s: %w", job.URL, ingestErr)
 	}
 	return nil
 }

@@ -34,9 +34,10 @@ const (
 
 // Job types, matching common_crawl_job.job_type.
 const (
-	TypeProbe   = "probe"
-	TypeImport  = "import"
-	TypeRetopic = "retopic"
+	TypeProbe     = "probe"
+	TypeImport    = "import"
+	TypeImportURL = "import_url"
+	TypeRetopic   = "retopic"
 )
 
 // Worker states, matching common_crawl_worker.state.
@@ -61,6 +62,7 @@ type Job struct {
 	State       string
 	Stage       string
 	Domain      string
+	URL         string // set only for job_type='import_url'
 	CrawlID     string
 	Topic       string
 	MaxSegments int
@@ -111,19 +113,19 @@ func (s *Store) ClaimNext(ctx context.Context, workerID string) (*Job, error) {
 	defer tx.Rollback()
 
 	var j Job
-	var stage, crawlID, topic, requestedBy sql.NullString
+	var stage, jobURL, crawlID, topic, requestedBy sql.NullString
 	var maxSegments sql.NullInt64
 
 	// /* worker-poll */ marks the query that runs on the idle timer, so it can
 	// be excluded from query-performance dashboards by digest.
 	err = tx.QueryRowContext(ctx, `/* worker-poll */
-		SELECT id, job_type, stage, domain, crawl_id, topic, max_segments, priority, requested_by
+		SELECT id, job_type, stage, domain, url, crawl_id, topic, max_segments, priority, requested_by
 		  FROM common_crawl_job
 		 WHERE state = 'queued'
 		 ORDER BY priority DESC, id
 		 LIMIT 1
 		 FOR UPDATE SKIP LOCKED`).
-		Scan(&j.ID, &j.JobType, &stage, &j.Domain, &crawlID, &topic, &maxSegments, &j.Priority, &requestedBy)
+		Scan(&j.ID, &j.JobType, &stage, &j.Domain, &jobURL, &crawlID, &topic, &maxSegments, &j.Priority, &requestedBy)
 
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -133,6 +135,7 @@ func (s *Store) ClaimNext(ctx context.Context, workerID string) (*Job, error) {
 	}
 
 	j.Stage = stage.String
+	j.URL = jobURL.String
 	j.CrawlID = crawlID.String
 	j.Topic = topic.String
 	j.RequestedBy = requestedBy.String
