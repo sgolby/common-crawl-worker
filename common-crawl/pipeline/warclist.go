@@ -43,6 +43,9 @@ func BuildWARCList(ctx context.Context, cfg Config, lg Logger, crawl, target, ou
 	if outputPath == "" {
 		outputPath = filepath.Join(cdxDir, DefaultWarcListBasename)
 	}
+	if !strings.HasSuffix(outputPath, ".bz2") {
+		outputPath += ".bz2"
+	}
 	if err := writeSegments(outputPath, segments); err != nil {
 		return nil, fmt.Errorf("writing %s: %w", outputPath, err)
 	}
@@ -57,11 +60,10 @@ func BuildWARCList(ctx context.Context, cfg Config, lg Logger, crawl, target, ou
 // unique segments. Malformed lines are skipped rather than fatal — a single bad
 // record should not cost the whole listing.
 func collectWARCSegments(ctx context.Context, cdxDir string) ([]Segment, error) {
-	matches, err := filepath.Glob(filepath.Join(cdxDir, "page-*.jsonl"))
+	matches, err := globJSONL(filepath.Join(cdxDir, "page-*.jsonl"))
 	if err != nil {
 		return nil, fmt.Errorf("globbing %s: %w", cdxDir, err)
 	}
-	sort.Strings(matches)
 	if len(matches) == 0 {
 		return nil, fmt.Errorf("no CDX JSONL files under %s — run the listing stage first", cdxDir)
 	}
@@ -81,7 +83,7 @@ func collectWARCSegments(ctx context.Context, cdxDir string) ([]Segment, error) 
 			return nil, err
 		}
 
-		f, err := os.Open(path)
+		f, err := openJSONL(path)
 		if err != nil {
 			continue
 		}
@@ -160,42 +162,21 @@ func toInt64(v any) (int64, bool) {
 }
 
 func writeSegments(path string, segments []Segment) error {
-	tmp := path + ".part"
-	f, err := os.Create(tmp)
-	if err != nil {
-		return err
-	}
-
-	w := bufio.NewWriter(f)
+	var lines [][]byte
 	for _, seg := range segments {
 		data, err := json.Marshal(seg)
 		if err != nil {
-			f.Close()
 			return err
 		}
-		if _, err := w.Write(data); err != nil {
-			f.Close()
-			return err
-		}
-		if err := w.WriteByte('\n'); err != nil {
-			f.Close()
-			return err
-		}
+		lines = append(lines, data)
 	}
-	if err := w.Flush(); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return writeSegmentsBz(path, lines)
 }
 
-// LoadSegments reads a warc-list.jsonl file. Only filename, offset and length
-// are required; url and timestamp are informational.
+// LoadSegments reads a warc-list.jsonl(.bz2) file. Only filename, offset and
+// length are required; url and timestamp are informational.
 func LoadSegments(path string) ([]Segment, error) {
-	f, err := os.Open(path)
+	f, err := openJSONL(path)
 	if err != nil {
 		return nil, err
 	}

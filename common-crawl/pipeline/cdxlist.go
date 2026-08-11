@@ -153,8 +153,8 @@ func ListCDX(ctx context.Context, cfg Config, lg Logger, crawl, target string, o
 			continue
 		}
 
-		pagePath := filepath.Join(outDir, fmt.Sprintf("page-%05d.jsonl", i/blocksPerPageFile))
-		if err := writeLines(pagePath, records, !truncated[pagePath]); err != nil {
+		pagePath := filepath.Join(outDir, fmt.Sprintf("page-%05d.jsonl.bz2", i/blocksPerPageFile))
+		if err := appendLinesBz(pagePath, records, !truncated[pagePath]); err != nil {
 			failed++
 			logf(lg, LevelWarn, StageCDXList, "could not write %s: %v", pagePath, err)
 			continue
@@ -416,38 +416,10 @@ func filterBlock(gzData []byte, lo, hi string) (out [][]byte, rawCount, unparsab
 	return out, rawCount, unparsable, sc.Err()
 }
 
-// writeLines appends records to a page file, truncating it first when this is
-// the run's first write to that path.
-func writeLines(path string, lines [][]byte, truncate bool) error {
-	flags := os.O_CREATE | os.O_WRONLY
-	if truncate {
-		flags |= os.O_TRUNC
-	} else {
-		flags |= os.O_APPEND
-	}
-
-	f, err := os.OpenFile(path, flags, 0o644)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-
-	w := bufio.NewWriter(f)
-	for _, line := range lines {
-		if _, err := w.Write(line); err != nil {
-			return err
-		}
-		if err := w.WriteByte('\n'); err != nil {
-			return err
-		}
-	}
-	return w.Flush()
-}
-
-// CountCDXRecords totals the lines across the saved page-*.jsonl files for a
-// crawl + host, reporting what is already on disk without re-listing.
+// CountCDXRecords totals the lines across the saved page-*.jsonl(.bz2) files
+// for a crawl + host, reporting what is already on disk without re-listing.
 func CountCDXRecords(cfg Config, crawl, host string) (int, error) {
-	matches, err := filepath.Glob(filepath.Join(cfg.CDXDir(crawl, host), "page-*.jsonl"))
+	matches, err := globJSONL(filepath.Join(cfg.CDXDir(crawl, host), "page-*.jsonl"))
 	if err != nil {
 		return 0, err
 	}
@@ -462,8 +434,8 @@ func CountCDXRecords(cfg Config, crawl, host string) (int, error) {
 	return total, nil
 }
 
-func countLines(path string) (int, error) {
-	f, err := os.Open(path)
+func countLines(plainPath string) (int, error) {
+	f, err := openJSONL(plainPath)
 	if err != nil {
 		return 0, err
 	}
