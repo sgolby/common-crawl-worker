@@ -25,10 +25,7 @@ import (
 	"time"
 )
 
-// CDXAPITemplate builds the per-crawl CDX endpoint.
-const CDXAPITemplate = "https://index.commoncrawl.org/%s-index"
-
-// DefaultUserAgent identifies us to Common Crawl's index server with a contact
+// DefaultUserAgent identifies us to Common Crawl's data server with a contact
 // address rather than Go's anonymous default, so they can get in touch instead
 // of silently rate-limiting us.
 const DefaultUserAgent = "common-crawl-tools/1.0 (+scott@golby.com)"
@@ -39,9 +36,6 @@ const (
 	cdxRetryDelay    = 10 * time.Second
 	cdxTimeout       = 30 * time.Second
 )
-
-// CDXAPI returns the CDX API base URL for a crawl id.
-func CDXAPI(crawl string) string { return fmt.Sprintf(CDXAPITemplate, crawl) }
 
 // defaultURLDumpBaseDir returns ~/cc-url-lists. Only used by DefaultConfig — the
 // worker supplies the path explicitly, because it runs as a service account
@@ -113,8 +107,8 @@ func cdxGet(ctx context.Context, cfg Config, lg Logger, stage, rawURL string, ti
 			// This is the message that stops a two-minute wait looking like a
 			// hang in the Admin panel. Keep it user-legible.
 			logf(lg, LevelWarn, stage,
-				"Common Crawl index: %v — retrying in %s (attempt %d of %d)",
-				lastErr, delay, attempt+1, cdxRetryAttempts)
+				"%s: %v — retrying in %s (attempt %d of %d)",
+				rawURL, lastErr, delay, attempt+1, cdxRetryAttempts)
 			if err := sleepCtx(ctx, delay); err != nil {
 				return nil, err
 			}
