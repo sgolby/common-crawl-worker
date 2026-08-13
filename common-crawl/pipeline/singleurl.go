@@ -367,6 +367,8 @@ func IngestOneSegment(ctx context.Context, cfg Config, lg Logger, path string, o
 	if title == "" && content == "" {
 		return fmt.Errorf("no extractable title or text in the page")
 	}
+	description := extractMetaDescription(string(htmlBytes))
+	keywords    := extractMetaKeywords(string(htmlBytes))
 
 	topic := opts.Topic
 	if topic == "" {
@@ -376,7 +378,7 @@ func IngestOneSegment(ctx context.Context, cfg Config, lg Logger, path string, o
 		}
 	}
 
-	doc := buildSolrDoc(targetURL, title, content, topic, opts.ComputeDigest, opts.Boost)
+	doc := buildSolrDoc(targetURL, title, description, keywords, content, topic, opts.ComputeDigest, opts.Boost)
 	commitWithin := opts.CommitWithinMs
 	if commitWithin <= 0 {
 		commitWithin = defaultCommitWithinMs

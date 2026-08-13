@@ -187,6 +187,13 @@ func surtBounds(host string) (lo, hi string) {
 	return surt + ")", surt + "-"
 }
 
+// EnsureClusterIdx is the exported entry point for tools that only need the
+// cluster.idx cached (e.g. fetch-cluster-idx). Internal pipeline code calls
+// ensureClusterIdx directly.
+func EnsureClusterIdx(ctx context.Context, cfg Config, lg Logger, crawl, base string) (string, error) {
+	return ensureClusterIdx(ctx, cfg, lg, crawl, base)
+}
+
 // ensureClusterIdx downloads cluster.idx for a crawl unless it is already
 // cached. A published crawl never changes, so there is no expiry.
 func ensureClusterIdx(ctx context.Context, cfg Config, lg Logger, crawl, base string) (string, error) {

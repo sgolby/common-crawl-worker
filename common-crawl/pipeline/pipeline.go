@@ -19,7 +19,6 @@ package pipeline
 import (
 	"context"
 	"fmt"
-	"os"
 	"path/filepath"
 	"time"
 )
@@ -81,9 +80,8 @@ type Config struct {
 	WARCBaseDir string
 
 	// ClusterIdxBaseDir caches cluster.idx per crawl — roughly 250MB each, and
-	// immutable once a crawl is published. Defaults to $HOME/.cache/cc-index,
-	// the same path new-url-list-for-domain uses, so a worker running as
-	// `crawler` reuses a file the CLI tool has already fetched.
+	// immutable once a crawl is published. Defaults to /var/warc/indexes,
+	// shared with the standalone CLI tools so a cluster.idx is never fetched twice.
 	ClusterIdxBaseDir string
 
 	// SolrURL is the Solr base URL, e.g. http://localhost:8983 (no /solr).
@@ -104,15 +102,11 @@ func DefaultConfig() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return Config{}, fmt.Errorf("could not determine home directory: %w", err)
-	}
 
 	return Config{
 		URLDumpBaseDir:    base,
 		WARCBaseDir:       "/var/warc/segments",
-		ClusterIdxBaseDir: filepath.Join(home, ".cache", "cc-index"),
+		ClusterIdxBaseDir: "/var/warc/indexes",
 		SolrURL:           "http://localhost:8983",
 		SolrCore:          "nutch",
 		UserAgent:         DefaultUserAgent,

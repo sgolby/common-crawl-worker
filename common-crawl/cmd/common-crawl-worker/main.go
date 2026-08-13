@@ -21,8 +21,8 @@
 //	COMMON_CRAWL_POLL_SECONDS       fallback DB poll interval (default 60)
 //	COMMON_CRAWL_HEARTBEAT_SECONDS  idle heartbeat interval (default 60)
 //	COMMON_CRAWL_URL_DUMP_DIR       CDX listing root (default $HOME/cc-url-lists)
-//	COMMON_CRAWL_WARC_DIR           downloaded segment root (default /var/warc/segments)
-//	COMMON_CRAWL_CLUSTER_IDX_DIR    cluster.idx cache (default $HOME/.cache/cc-index)
+//	COMMON_CRAWL_WARC_DIR           WARC root dir; segments live at $dir/segments (default /var/warc)
+//	COMMON_CRAWL_INDEX              cluster.idx cache root (default /var/warc/indexes)
 //	SOLR_URL              default http://localhost:8983
 //	SOLR_CORE             default nutch
 //
@@ -40,6 +40,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -238,9 +239,9 @@ func pipelineConfigFromEnv() (pipeline.Config, error) {
 		cfg.URLDumpBaseDir = v
 	}
 	if v := os.Getenv("COMMON_CRAWL_WARC_DIR"); v != "" {
-		cfg.WARCBaseDir = v
+		cfg.WARCBaseDir = filepath.Join(v, "segments")
 	}
-	if v := os.Getenv("COMMON_CRAWL_CLUSTER_IDX_DIR"); v != "" {
+	if v := os.Getenv("COMMON_CRAWL_INDEX"); v != "" {
 		cfg.ClusterIdxBaseDir = v
 	}
 	if v := os.Getenv("SOLR_URL"); v != "" {
