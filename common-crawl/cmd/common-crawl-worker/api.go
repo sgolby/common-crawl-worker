@@ -51,7 +51,14 @@ type statusResponse struct {
 	Draining     bool   `json:"draining"`
 	CurrentJob   uint64 `json:"current_job_id"`
 	CurrentStage string `json:"current_stage"`
-	UptimeSecs   int64  `json:"uptime_seconds"`
+
+	// NutchCurrentJob/NutchCurrentStage report the independent nutch_crawl_job
+	// claim loop — see the worker struct's header comment for why this worker
+	// can be running one job of each kind at once.
+	NutchCurrentJob   uint64 `json:"nutch_current_job_id"`
+	NutchCurrentStage string `json:"nutch_current_stage"`
+
+	UptimeSecs int64 `json:"uptime_seconds"`
 
 	// LastDBWriteSecs is how long ago this worker last wrote to MySQL. A large
 	// number here on a worker that is answering means the database path is
@@ -119,16 +126,18 @@ func (c *worker) auth(next http.HandlerFunc) http.HandlerFunc {
 func (c *worker) handleStatus(w http.ResponseWriter, r *http.Request) {
 	c.mu.Lock()
 	resp := statusResponse{
-		WorkerID:         c.workerID,
-		Version:          version,
-		Hostname:         hostname(),
-		PID:              pid(),
-		State:            c.state,
-		Draining:         c.draining,
-		CurrentJob:       c.currentJob,
-		CurrentStage:     c.currentStage,
-		UptimeSecs:       int64(time.Since(c.startedAt).Seconds()),
-		PollIntervalSecs: int64(c.pollInterval / time.Second),
+		WorkerID:          c.workerID,
+		Version:           version,
+		Hostname:          hostname(),
+		PID:               pid(),
+		State:             c.state,
+		Draining:          c.draining,
+		CurrentJob:        c.currentJob,
+		CurrentStage:      c.currentStage,
+		NutchCurrentJob:   c.nutchCurrentJob,
+		NutchCurrentStage: c.nutchCurrentStage,
+		UptimeSecs:        int64(time.Since(c.startedAt).Seconds()),
+		PollIntervalSecs:  int64(c.pollInterval / time.Second),
 	}
 	if !c.lastDBWrite.IsZero() {
 		resp.LastDBWriteSecs = int64(time.Since(c.lastDBWrite).Seconds())
@@ -157,9 +166,14 @@ func (c *worker) handleStatus(w http.ResponseWriter, r *http.Request) {
 
 func (c *worker) handlePoll(w http.ResponseWriter, r *http.Request) {
 	c.kick()
+	c.kickNutch()
 	writeJSON(w, map[string]any{"ok": true, "woken": true})
 }
 
+// handleCancel is shared by common_crawl_job and nutch_crawl_job IDs — the
+// two ID spaces are independent (each table has its own AUTO_INCREMENT), so
+// Admin's job-kind selection determines which table an id refers to, but a
+// worker holding a job from either queue can be asked to stop it here.
 func (c *worker) handleCancel(w http.ResponseWriter, r *http.Request) {
 	idStr := r.PathValue("id")
 	id, err := strconv.ParseUint(idStr, 10, 64)
@@ -171,9 +185,18 @@ func (c *worker) handleCancel(w http.ResponseWriter, r *http.Request) {
 	c.mu.Lock()
 	current := c.currentJob
 	cancel := c.cancelCurrent
+	nutchCurrent := c.nutchCurrentJob
+	nutchCancel := c.nutchCancelCurrent
 	c.mu.Unlock()
 
-	if current != id || cancel == nil {
+	switch {
+	case current == id && cancel != nil:
+		cancel()
+		writeJSON(w, map[string]any{"ok": true, "applied": true, "kind": "common_crawl"})
+	case nutchCurrent == id && nutchCancel != nil:
+		nutchCancel()
+		writeJSON(w, map[string]any{"ok": true, "applied": true, "kind": "nutch_crawl"})
+	default:
 		// Not ours. Admin will have set state='cancelling'; whichever worker
 		// holds it picks that up at its next stage boundary.
 		writeJSON(w, map[string]any{
@@ -181,11 +204,7 @@ func (c *worker) handleCancel(w http.ResponseWriter, r *http.Request) {
 			"applied": false,
 			"reason":  "this worker is not running that job",
 		})
-		return
 	}
-
-	cancel()
-	writeJSON(w, map[string]any{"ok": true, "applied": true})
 }
 
 func (c *worker) handleDrain(w http.ResponseWriter, r *http.Request) {

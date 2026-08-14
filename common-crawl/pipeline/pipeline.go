@@ -92,6 +92,12 @@ type Config struct {
 
 	// UserAgent identifies us to Common Crawl. Keep a contact address in it.
 	UserAgent string
+
+	// NutchScriptsDir is where linux-server/scripts/nutch/crawl-{direct,bulk,
+	// spider}.sh are deployed, e.g. /home/crawler/scripts/nutch. Empty means
+	// the caller falls back to that same default — see nutchScriptsDir() in
+	// cmd/common-crawl-worker/nutchrunner.go.
+	NutchScriptsDir string
 }
 
 // DefaultConfig returns the values the CLI tools use, with URLDumpBaseDir

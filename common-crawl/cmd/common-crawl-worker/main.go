@@ -25,6 +25,9 @@
 //	COMMON_CRAWL_INDEX              cluster.idx cache root (default /var/warc/indexes)
 //	SOLR_URL              default http://localhost:8983
 //	SOLR_CORE             default nutch
+//	NUTCH_SCRIPTS_DIR     where crawl-{direct,bulk,spider}.sh live
+//	                      (default /home/crawler/scripts/nutch) — see
+//	                      nutchrunner.go, the live-Nutch-crawl claim loop
 //
 // The database user should be one dedicated to the worker rather than the
 // web application's. Machine traffic is then separately attributable in
@@ -48,6 +51,7 @@ import (
 	"time"
 
 	"gosearchtools/common-crawl/jobstore"
+	"gosearchtools/common-crawl/nutchjobstore"
 	"gosearchtools/common-crawl/pipeline"
 	"gosearchtools/datastore"
 	mysqlstore "gosearchtools/datastore/mysql"
@@ -71,11 +75,19 @@ const (
 )
 
 // worker holds everything the runner and the API both need.
+//
+// This process runs TWO independent claim loops — common_crawl_job (Common
+// Crawl WARC ingestion, the fields below) and nutch_crawl_job (live Nutch
+// crawls, the nutch* fields further down) — because a multi-hour Nutch crawl
+// must never block WARC ingestion, or vice versa. They can genuinely both be
+// running at once, which is why each has its own current-job/current-stage/
+// cancel tracking rather than sharing the fields below.
 type worker struct {
-	store  *jobstore.Store
-	cfg    pipeline.Config
-	db     *sql.DB
-	logger *log.Logger
+	store      *jobstore.Store
+	nutchStore *nutchjobstore.Store
+	cfg        pipeline.Config
+	db         *sql.DB
+	logger     *log.Logger
 
 	workerID string
 	apiAddr  string
@@ -91,6 +103,9 @@ type worker struct {
 	// look again as soon as it is free.
 	wake chan struct{}
 
+	// nutchWake is the same idea for the nutch_crawl_job claim loop.
+	nutchWake chan struct{}
+
 	// mu guards the fields below, which the API reads while the runner writes.
 	mu           sync.Mutex
 	state        string
@@ -100,8 +115,15 @@ type worker struct {
 	lastDBWrite  time.Time
 	draining     bool
 
-	// cancelCurrent stops the running job. Replaced on each claim.
+	// cancelCurrent stops the running common_crawl_job. Replaced on each claim.
 	cancelCurrent context.CancelFunc
+
+	// nutchCurrentJob/nutchCurrentStage/nutchCancelCurrent are the same idea,
+	// tracked separately because a nutch_crawl_job can be running at the same
+	// time as a common_crawl_job.
+	nutchCurrentJob    uint64
+	nutchCurrentStage  string
+	nutchCancelCurrent context.CancelFunc
 }
 
 func main() {
@@ -147,8 +169,9 @@ func main() {
 	apiSrv := c.startAPI()
 
 	var wg sync.WaitGroup
-	wg.Add(2)
+	wg.Add(3)
 	go func() { defer wg.Done(); c.runClaimLoop(ctx) }()
+	go func() { defer wg.Done(); c.runNutchClaimLoop(ctx) }()
 	go func() { defer wg.Done(); c.runHeartbeat(ctx) }()
 
 	<-ctx.Done()
@@ -203,6 +226,7 @@ func newWorker(logger *log.Logger) (*worker, error) {
 
 	c := &worker{
 		store:             jobstore.New(db),
+		nutchStore:        nutchjobstore.New(db),
 		cfg:               pipeCfg,
 		db:                db,
 		logger:            logger,
@@ -212,6 +236,7 @@ func newWorker(logger *log.Logger) (*worker, error) {
 		pollInterval:      time.Duration(envInt("COMMON_CRAWL_POLL_SECONDS", defaultPollSeconds)) * time.Second,
 		heartbeatInterval: time.Duration(envInt("COMMON_CRAWL_HEARTBEAT_SECONDS", defaultHeartbeatSeconds)) * time.Second,
 		wake:              make(chan struct{}, 1),
+		nutchWake:         make(chan struct{}, 1),
 		state:             jobstore.WorkerStarting,
 		startedAt:         time.Now(),
 	}
@@ -249,6 +274,9 @@ func pipelineConfigFromEnv() (pipeline.Config, error) {
 	}
 	if v := os.Getenv("SOLR_CORE"); v != "" {
 		cfg.SolrCore = v
+	}
+	if v := os.Getenv("NUTCH_SCRIPTS_DIR"); v != "" {
+		cfg.NutchScriptsDir = v
 	}
 	if cfg.WARCBaseDir == "" {
 		cfg.WARCBaseDir = "/var/warc/segments"
