@@ -355,7 +355,7 @@ func IngestOneSegment(ctx context.Context, cfg Config, lg Logger, path string, o
 		return err
 	}
 
-	targetURL, htmlBytes, _, ok, err := extractHTMLFromWARCSegment(path)
+	targetURL, htmlBytes, _, warcDate, lastMod, ok, err := extractHTMLFromWARCSegment(path)
 	if err != nil {
 		return fmt.Errorf("reading %s: %w", path, err)
 	}
@@ -367,8 +367,13 @@ func IngestOneSegment(ctx context.Context, cfg Config, lg Logger, path string, o
 	if title == "" && content == "" {
 		return fmt.Errorf("no extractable title or text in the page")
 	}
-	description := extractMetaDescription(string(htmlBytes))
-	keywords    := extractMetaKeywords(string(htmlBytes))
+	htmlStr     := string(htmlBytes)
+	description := extractMetaDescription(htmlStr)
+	keywords    := extractMetaKeywords(htmlStr)
+	outlinks    := extractOutlinks(htmlStr, targetURL)
+	lang        := detectLanguage(content)
+	tld         := extractTLD(targetURL)
+	summary     := Summarize(content)
 
 	topic := opts.Topic
 	if topic == "" {
@@ -378,7 +383,7 @@ func IngestOneSegment(ctx context.Context, cfg Config, lg Logger, path string, o
 		}
 	}
 
-	doc := buildSolrDoc(targetURL, title, description, keywords, content, topic, opts.ComputeDigest, opts.Boost)
+	doc := buildSolrDoc(targetURL, title, description, keywords, content, summary, topic, lang, tld, opts.Subcollection, warcDate, lastMod, outlinks, opts.ComputeDigest, opts.Boost)
 	commitWithin := opts.CommitWithinMs
 	if commitWithin <= 0 {
 		commitWithin = defaultCommitWithinMs

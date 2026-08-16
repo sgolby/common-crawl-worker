@@ -95,10 +95,12 @@ func readGzAll(path string) ([]byte, error) {
 // segment holds an HTML HTTP response. ok=false with a nil error means the
 // segment was readable but is not HTML (a redirect, an image, a revisit
 // record) — a normal outcome, not a failure.
-func extractHTMLFromWARCSegment(path string) (targetURL string, htmlBytes []byte, contentType string, ok bool, err error) {
+// warcDate is the WARC-Date header (fetch time); lastModified is the HTTP
+// Last-Modified response header. Both may be empty strings.
+func extractHTMLFromWARCSegment(path string) (targetURL string, htmlBytes []byte, contentType, warcDate, lastModified string, ok bool, err error) {
 	raw, err := readGzAll(path)
 	if err != nil {
-		return "", nil, "", false, err
+		return "", nil, "", "", "", false, err
 	}
 
 	start := bytes.Index(raw, []byte("WARC/1.0"))
@@ -106,43 +108,45 @@ func extractHTMLFromWARCSegment(path string) (targetURL string, htmlBytes []byte
 		start = bytes.Index(raw, []byte("WARC/1.1"))
 	}
 	if start == -1 {
-		return "", nil, "", false, nil
+		return "", nil, "", "", "", false, nil
 	}
 	raw = raw[start:]
 
 	warcHeaderBlock, rest, split := splitOnceDoubleCRLF(raw)
 	if !split {
-		return "", nil, "", false, nil
+		return "", nil, "", "", "", false, nil
 	}
 	warcHeaders := parseHeadersBlock(warcHeaderBlock)
 
 	warcType := strings.ToLower(warcHeaders["warc-type"])
 	target := strings.TrimSpace(warcHeaders["warc-target-uri"])
 	if target == "" {
-		return "", nil, "", false, nil
+		return "", nil, "", "", "", false, nil
 	}
 	if warcType != "" && warcType != "response" {
-		return "", nil, "", false, nil
+		return "", nil, "", "", "", false, nil
 	}
+	warcDate = warcHeaders["warc-date"]
 
 	rest = bytes.TrimLeft(rest, "\r\n")
 
 	httpHeaderBlock, httpBody, httpSplit := splitOnceDoubleCRLF(rest)
 	if !httpSplit {
-		return "", nil, "", false, nil
+		return "", nil, "", "", "", false, nil
 	}
 
 	httpLines := splitLines(httpHeaderBlock)
 	if len(httpLines) == 0 {
-		return "", nil, "", false, nil
+		return "", nil, "", "", "", false, nil
 	}
 
 	// Line 0 is the status line; the rest are headers.
 	httpHeaders := parseHeadersBlock(bytes.Join(httpLines[1:], []byte("\n")))
 	ct := httpHeaders["content-type"]
 	if !strings.Contains(strings.ToLower(ct), "text/html") {
-		return "", nil, "", false, nil
+		return "", nil, "", "", "", false, nil
 	}
+	lastModified = httpHeaders["last-modified"]
 
-	return target, httpBody, ct, true, nil
+	return target, httpBody, ct, warcDate, lastModified, true, nil
 }

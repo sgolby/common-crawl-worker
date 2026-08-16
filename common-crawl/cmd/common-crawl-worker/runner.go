@@ -220,7 +220,7 @@ func (c *worker) runImportJob(ctx context.Context, job *jobstore.Job, lg pipelin
 		return err
 	}
 
-	opts := pipeline.IngestOptions{Topic: job.Topic}
+	opts := pipeline.IngestOptions{Topic: job.Topic, Subcollection: crawl}
 	if job.Topic == "" {
 		// No explicit topic: resolve each URL through url_topic_map. A database
 		// failure here stops the job rather than mislabelling everything.
@@ -293,7 +293,7 @@ func (c *worker) runImportURLJob(ctx context.Context, job *jobstore.Job, lg pipe
 		return err
 	}
 
-	opts := pipeline.IngestOptions{Topic: job.Topic}
+	opts := pipeline.IngestOptions{Topic: job.Topic, Subcollection: crawl}
 	if job.Topic == "" {
 		opts.Resolver = pipeline.NewTopicResolver(c.db)
 	}
