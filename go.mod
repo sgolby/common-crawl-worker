@@ -3,6 +3,7 @@ module gosearchtools
 go 1.26
 
 require (
+	github.com/DavidBelicza/TextRank/v2 v2.2.0
 	github.com/go-sql-driver/mysql v1.10.0
 	github.com/joho/godotenv v1.5.1
 	golang.org/x/net v0.47.0
