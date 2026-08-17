@@ -323,8 +323,9 @@ func (c *worker) runRetopicJob(ctx context.Context, job *jobstore.Job, lg pipeli
 	}
 
 	res, err := pipeline.Retopic(ctx, c.cfg, lg, pipeline.RetopicOptions{
-		Host:     job.Domain,
-		NewTopic: job.Topic,
+		Host:      job.Domain,
+		URLPrefix: job.URL,
+		NewTopic:  job.Topic,
 		// Only documents that came in unlabelled are rewritten, so a topic set
 		// by hand is never clobbered by a later bulk run.
 		OnlyCurrentTopic: pipeline.NoTopic,
