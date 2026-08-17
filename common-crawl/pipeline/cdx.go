@@ -28,7 +28,7 @@ import (
 // DefaultUserAgent identifies us to Common Crawl's data server with a contact
 // address rather than Go's anonymous default, so they can get in touch instead
 // of silently rate-limiting us.
-const DefaultUserAgent = "common-crawl-tools/1.0 (+scott@golby.com)"
+const DefaultUserAgent = "GoSearchBot/1.0 (+https://appbite.com/bot; crawler@appbite.com)"
 
 // Retry policy for CDX calls. Unchanged from the CLI tools.
 const (
