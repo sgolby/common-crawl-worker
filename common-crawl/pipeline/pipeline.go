@@ -72,8 +72,8 @@ func logf(lg Logger, level, stage, format string, args ...any) {
 // a worker running as `crawler` and a worker running as anything else behave
 // identically as long as they are configured identically.
 type Config struct {
-	// URLDumpBaseDir is the equivalent of ~/cc-url-lists. CDX listings and the
-	// collinfo.json cache live under it.
+	// URLDumpBaseDir is the root for CDX listings and the collinfo.json cache,
+	// e.g. /var/warc/indexes. Per-crawl subdirs sit alongside cluster.idx.
 	URLDumpBaseDir string
 
 	// WARCBaseDir is where downloaded segments land, e.g. /var/warc/segments.

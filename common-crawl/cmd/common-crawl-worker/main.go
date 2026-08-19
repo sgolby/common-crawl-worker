@@ -20,7 +20,7 @@
 //	COMMON_CRAWL_API_SECRET         shared secret required on every control API call
 //	COMMON_CRAWL_POLL_SECONDS       fallback DB poll interval (default 60)
 //	COMMON_CRAWL_HEARTBEAT_SECONDS  idle heartbeat interval (default 60)
-//	COMMON_CRAWL_URL_DUMP_DIR       CDX listing root (default $HOME/cc-url-lists)
+//	COMMON_CRAWL_URL_DUMP_DIR       CDX listing root (default /var/warc/indexes)
 //	COMMON_CRAWL_WARC_DIR           WARC root dir; segments live at $dir/segments (default /var/warc)
 //	COMMON_CRAWL_INDEX              cluster.idx cache root (default /var/warc/indexes)
 //	SOLR_URL              default http://localhost:8983
@@ -53,14 +53,13 @@ import (
 	"gosearchtools/common-crawl/jobstore"
 	"gosearchtools/common-crawl/nutchjobstore"
 	"gosearchtools/common-crawl/pipeline"
+	"gosearchtools/config"
 	"gosearchtools/datastore"
 	mysqlstore "gosearchtools/datastore/mysql"
-
-	"github.com/joho/godotenv"
 )
 
 // version is bumped by hand, the same way appVersion in the web application is.
-const version = "v1.00.0002"
+const version = "v1.00.0003"
 
 // Defaults. The poll interval is deliberately long: the control API is the
 // normal way work starts, and this is only the backstop for a missed call.
@@ -136,11 +135,7 @@ func main() {
 		return
 	}
 
-	if *envFile != "" {
-		if err := godotenv.Load(*envFile); err != nil {
-			log.Fatalf("could not read %s: %v", *envFile, err)
-		}
-	}
+	config.LoadEnv(*envFile)
 
 	logger := log.New(os.Stdout, "", log.LstdFlags|log.LUTC)
 

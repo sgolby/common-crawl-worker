@@ -37,15 +37,11 @@ const (
 	cdxTimeout       = 30 * time.Second
 )
 
-// defaultURLDumpBaseDir returns ~/cc-url-lists. Only used by DefaultConfig — the
-// worker supplies the path explicitly, because it runs as a service account
-// whose $HOME is not necessarily where the CLI tools wrote.
+// defaultURLDumpBaseDir returns /var/warc/indexes, co-located with cluster.idx.
+// Only used by DefaultConfig — the worker supplies the path explicitly via
+// COMMON_CRAWL_URL_DUMP_DIR.
 func defaultURLDumpBaseDir() (string, error) {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", fmt.Errorf("could not determine home directory: %w", err)
-	}
-	return filepath.Join(home, "cc-url-lists"), nil
+	return "/var/warc/indexes", nil
 }
 
 // NormalizeToDomain turns a URL or bare hostname into a hostname only — no
