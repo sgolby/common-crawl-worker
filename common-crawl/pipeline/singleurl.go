@@ -135,7 +135,7 @@ func ListCDXForURL(ctx context.Context, cfg Config, lg Logger, crawl, rawURL str
 		}
 		lo, hi := surtBounds(host)
 
-		blocks, err := selectBlocks(clusterPath, lo, hi)
+		blocks, _, err := selectBlocks(clusterPath, lo, hi)
 		if err != nil {
 			return Segment{}, fmt.Errorf("scanning the block index for %s: %w", host, err)
 		}

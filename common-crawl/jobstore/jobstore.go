@@ -118,13 +118,71 @@ func (s *Store) ClaimNext(ctx context.Context, workerID string) (*Job, error) {
 
 	// /* worker-poll */ marks the query that runs on the idle timer, so it can
 	// be excluded from query-performance dashboards by digest.
+	// Probe jobs are intentionally excluded here: they are claimed by the
+	// dedicated probe loop (ClaimNextOfType) so they never block behind a
+	// multi-hour download in this loop.
 	err = tx.QueryRowContext(ctx, `/* worker-poll */
 		SELECT id, job_type, stage, domain, url, crawl_id, topic, max_segments, priority, requested_by
 		  FROM common_crawl_job
-		 WHERE state = 'queued'
+		 WHERE state = 'queued' AND job_type != 'probe'
 		 ORDER BY priority DESC, id
 		 LIMIT 1
 		 FOR UPDATE SKIP LOCKED`).
+		Scan(&j.ID, &j.JobType, &stage, &j.Domain, &jobURL, &crawlID, &topic, &maxSegments, &j.Priority, &requestedBy)
+
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("claim: select: %w", err)
+	}
+
+	j.Stage = stage.String
+	j.URL = jobURL.String
+	j.CrawlID = crawlID.String
+	j.Topic = topic.String
+	j.RequestedBy = requestedBy.String
+	j.MaxSegments = int(maxSegments.Int64)
+	j.State = StateRunning
+	j.WorkerID = workerID
+
+	now := time.Now()
+	_, err = tx.ExecContext(ctx, `/* worker */
+		UPDATE common_crawl_job
+		   SET state = 'running', worker_id = ?, claim_time = ?, start_time = ?, update_time = ?
+		 WHERE id = ?`,
+		workerID, now, now, now, j.ID)
+	if err != nil {
+		return nil, fmt.Errorf("claim: update: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("claim: commit: %w", err)
+	}
+	return &j, nil
+}
+
+// ClaimNextOfType is like ClaimNext but restricted to a single job_type.
+// Used by dedicated loops (e.g. the probe loop) so they never block on jobs
+// of other types.
+func (s *Store) ClaimNextOfType(ctx context.Context, workerID, jobType string) (*Job, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("claim: begin: %w", err)
+	}
+	defer tx.Rollback()
+
+	var j Job
+	var stage, jobURL, crawlID, topic, requestedBy sql.NullString
+	var maxSegments sql.NullInt64
+
+	err = tx.QueryRowContext(ctx, `/* worker-poll */
+		SELECT id, job_type, stage, domain, url, crawl_id, topic, max_segments, priority, requested_by
+		  FROM common_crawl_job
+		 WHERE state = 'queued' AND job_type = ?
+		 ORDER BY priority DESC, id
+		 LIMIT 1
+		 FOR UPDATE SKIP LOCKED`, jobType).
 		Scan(&j.ID, &j.JobType, &stage, &j.Domain, &jobURL, &crawlID, &topic, &maxSegments, &j.Priority, &requestedBy)
 
 	if err == sql.ErrNoRows {

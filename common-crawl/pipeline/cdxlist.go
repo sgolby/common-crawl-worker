@@ -99,7 +99,7 @@ func ListCDX(ctx context.Context, cfg Config, lg Logger, crawl, target string, o
 		return 0, err
 	}
 
-	blocks, err := selectBlocks(clusterPath, lo, hi)
+	blocks, _, err := selectBlocks(clusterPath, lo, hi)
 	if err != nil {
 		return 0, fmt.Errorf("scanning the block index: %w", err)
 	}
@@ -238,14 +238,20 @@ func ensureClusterIdx(ctx context.Context, cfg Config, lg Logger, crawl, base st
 // FIRST record, so the earliest records for a domain usually sit in the tail of
 // the block before the range starts. Its extra records are discarded later by
 // filterBlock.
-func selectBlocks(path, lo, hi string) ([]clusterBlock, error) {
+// selectBlocks walks the sorted cluster.idx once, collecting every block in
+// [lo, hi) plus the last block below lo (the straddle block whose tail may
+// contain the domain's earliest records). It also returns inRange: the count
+// of blocks whose start key actually falls within [lo, hi). A result with
+// inRange == 0 means only the straddle block was found — the domain is either
+// absent from the crawl or has so few pages that none start a block of their
+// own; callers that care about "truly present" should check inRange > 0.
+func selectBlocks(path, lo, hi string) (blocks []clusterBlock, inRange int, err error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer f.Close()
 
-	var blocks []clusterBlock
 	var prev *clusterBlock
 	prevEmitted := true
 
@@ -280,23 +286,24 @@ func selectBlocks(path, lo, hi string) ([]clusterBlock, error) {
 				prevEmitted = true
 			}
 			blocks = append(blocks, parse(fields))
+			inRange++
 
 		default:
 			// Past the range. cluster.idx is sorted, so nothing further can match.
 			if !prevEmitted && prev != nil {
 				blocks = append(blocks, *prev)
 			}
-			return blocks, sc.Err()
+			return blocks, inRange, sc.Err()
 		}
 	}
 	if err := sc.Err(); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	if !prevEmitted && prev != nil {
 		blocks = append(blocks, *prev)
 	}
-	return blocks, nil
+	return blocks, inRange, nil
 }
 
 // rangeFetch pulls one block by byte range.

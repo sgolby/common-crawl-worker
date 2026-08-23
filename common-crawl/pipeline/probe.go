@@ -62,15 +62,18 @@ func Probe(ctx context.Context, cfg Config, lg Logger, crawl, target string) (Pr
 	}
 
 	lo, hi := surtBounds(host)
-	blocks, err := selectBlocks(clusterPath, lo, hi)
+	_, inRange, err := selectBlocks(clusterPath, lo, hi)
 	if err != nil {
 		return res, fmt.Errorf("scanning the block index for %s: %w", host, err)
 	}
 
-	res.Blocks = len(blocks)
-	res.Pages = len(blocks)
-	res.InCrawl = len(blocks) > 0
-	res.EstRecords = int64(len(blocks)) * estRecordsPerBlock
+	// Only count blocks whose key falls within [lo, hi). The straddle block
+	// before the range is fetched during ListCDX for completeness, but its
+	// presence alone does not mean the domain has pages in this crawl.
+	res.Blocks = inRange
+	res.Pages = inRange
+	res.InCrawl = inRange > 0
+	res.EstRecords = int64(inRange) * estRecordsPerBlock
 
 	if !res.InCrawl {
 		logf(lg, LevelInfo, StageProbe, "%s is not present in %s", host, crawl)

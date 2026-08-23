@@ -92,6 +92,102 @@ func (c *worker) runJob(ctx context.Context, job *jobstore.Job) {
 // Job types
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Probe claim loop — runs independently of the main import loop
+// ---------------------------------------------------------------------------
+
+// runProbeClaimLoop is a lightweight twin of runClaimLoop that only ever
+// claims probe jobs. Because a probe is read-only and typically completes in
+// seconds, it should never be stuck behind a multi-hour WARC download.
+func (c *worker) runProbeClaimLoop(ctx context.Context) {
+	ticker := time.NewTicker(c.pollInterval)
+	defer ticker.Stop()
+
+	c.drainProbeQueue(ctx)
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-c.probeWake:
+			c.drainProbeQueue(ctx)
+		case <-ticker.C:
+			c.drainProbeQueue(ctx)
+		}
+	}
+}
+
+func (c *worker) drainProbeQueue(ctx context.Context) {
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+
+		job, err := c.store.ClaimNextOfType(ctx, c.workerID, jobstore.TypeProbe)
+		if err != nil {
+			c.logger.Printf("probe claim failed: %v", err)
+			return
+		}
+		if job == nil {
+			return
+		}
+
+		c.runProbeJobTracked(ctx, job)
+	}
+}
+
+// runProbeJobTracked wraps runProbeJob with its own cancel/tracking so the
+// probe loop's cancellation is independent from the main import loop's.
+func (c *worker) runProbeJobTracked(ctx context.Context, job *jobstore.Job) {
+	jobCtx, cancel := context.WithCancel(ctx)
+
+	c.mu.Lock()
+	c.probeCurrentJob = job.ID
+	c.probeCancelCurrent = cancel
+	c.mu.Unlock()
+
+	defer func() {
+		cancel()
+		c.mu.Lock()
+		c.probeCurrentJob = 0
+		c.probeCancelCurrent = nil
+		c.mu.Unlock()
+	}()
+
+	c.logger.Printf("probe job %d: %s", job.ID, job.Domain)
+	lg := c.jobLogger(jobCtx, job.ID)
+	lg.Log(pipeline.LevelInfo, "", fmt.Sprintf("starting probe for %s", job.Domain))
+
+	err := c.runProbeJob(jobCtx, job, lg)
+
+	if errors.Is(err, context.Canceled) || jobCtx.Err() != nil {
+		lg.Log(pipeline.LevelWarn, "", "probe job cancelled")
+		if merr := c.store.MarkCancelled(context.Background(), job.ID); merr != nil {
+			c.logger.Printf("probe job %d: could not mark cancelled: %v", job.ID, merr)
+		}
+		return
+	}
+
+	if err != nil {
+		lg.Log(pipeline.LevelError, "", err.Error())
+		if ferr := c.store.Fail(context.Background(), job.ID, firstLine(err.Error())); ferr != nil {
+			c.logger.Printf("probe job %d: could not mark failed: %v", job.ID, ferr)
+		}
+		c.logger.Printf("probe job %d: failed: %v", job.ID, err)
+		return
+	}
+
+	lg.Log(pipeline.LevelInfo, "", "finished")
+	if ferr := c.store.Finish(context.Background(), job.ID); ferr != nil {
+		c.logger.Printf("probe job %d: could not mark done: %v", job.ID, ferr)
+	}
+	c.logger.Printf("probe job %d: done", job.ID)
+}
+
+// ---------------------------------------------------------------------------
+// Job types
+// ---------------------------------------------------------------------------
+
 // runProbeJob answers "is this domain in Common Crawl, and roughly how big".
 // The result is written to the probe cache, so the Admin interface can answer
 // the same question instantly next time without involving a worker at all.
@@ -100,7 +196,14 @@ func (c *worker) runProbeJob(ctx context.Context, job *jobstore.Job, lg pipeline
 	if err != nil {
 		return err
 	}
-	return c.probeAndCache(ctx, job, lg, crawl, job.Domain)
+	err = c.probeAndCache(ctx, job, lg, crawl, job.Domain)
+	if err != nil && strings.Contains(err.Error(), "is not present in") {
+		// Absent from the crawl is a valid probe answer, not a job failure.
+		lg.Log(pipeline.LevelInfo, pipeline.StageNotPresent, err.Error())
+		c.setStage(ctx, job.ID, pipeline.StageNotPresent)
+		return nil
+	}
+	return err
 }
 
 // probeAndCache runs a Common Crawl probe for host, writes it to
@@ -176,6 +279,11 @@ func (c *worker) runImportJob(ctx context.Context, job *jobstore.Job, lg pipelin
 	_ = c.store.UpdateCounters(ctx, job.ID, jobstore.Counters{CDXRecords: &n})
 	c.noteDBWrite()
 
+	if records == 0 {
+		lg.Log(pipeline.LevelWarn, pipeline.StageCDXList, "no HTML pages found in CDX listing for "+job.Domain+" — domain may not be in this crawl")
+		return nil
+	}
+
 	// ---- WARC segment list ----------------------------------------------
 	c.setStage(ctx, job.ID, pipeline.StageWARCList)
 	if err := c.checkCancel(ctx, job.ID); err != nil {
@@ -239,6 +347,11 @@ func (c *worker) runImportJob(ctx context.Context, job *jobstore.Job, lg pipelin
 
 	if err != nil {
 		return fmt.Errorf("indexing %s: %w", job.Domain, err)
+	}
+	if ing.Failed > 0 {
+		lg.Log(pipeline.LevelWarn, pipeline.StagePartial,
+			fmt.Sprintf("%d segment(s) could not be downloaded — %d indexed, %d failed", ing.Failed, ing.Indexed, ing.Failed))
+		c.setStage(ctx, job.ID, pipeline.StagePartial)
 	}
 	return nil
 }

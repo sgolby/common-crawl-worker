@@ -59,7 +59,7 @@ import (
 )
 
 // version is bumped by hand, the same way appVersion in the web application is.
-const version = "v1.00.0003"
+const version = "v1.00.0005"
 
 // Defaults. The poll interval is deliberately long: the control API is the
 // normal way work starts, and this is only the backstop for a missed call.
@@ -105,6 +105,9 @@ type worker struct {
 	// nutchWake is the same idea for the nutch_crawl_job claim loop.
 	nutchWake chan struct{}
 
+	// probeWake kicks the dedicated probe claim loop independently of the main loop.
+	probeWake chan struct{}
+
 	// mu guards the fields below, which the API reads while the runner writes.
 	mu           sync.Mutex
 	state        string
@@ -123,6 +126,12 @@ type worker struct {
 	nutchCurrentJob    uint64
 	nutchCurrentStage  string
 	nutchCancelCurrent context.CancelFunc
+
+	// probeCancelCurrent stops a running probe job from the dedicated probe
+	// loop. Tracked separately so cancellation is scoped to the probe loop
+	// and does not interfere with the main import loop.
+	probeCurrentJob    uint64
+	probeCancelCurrent context.CancelFunc
 }
 
 func main() {
@@ -133,6 +142,13 @@ func main() {
 	if *showVersion {
 		fmt.Println("common-crawl-worker", version)
 		return
+	}
+
+	if *envFile != "" {
+		if pid, err := duplicateInstancePID(*envFile); err == nil && pid != 0 {
+			fmt.Fprintf(os.Stderr, "error: another instance is already running with --env-file %s (pid %d)\n", *envFile, pid)
+			os.Exit(1)
+		}
 	}
 
 	config.LoadEnv(*envFile)
@@ -164,9 +180,10 @@ func main() {
 	apiSrv := c.startAPI()
 
 	var wg sync.WaitGroup
-	wg.Add(3)
+	wg.Add(4)
 	go func() { defer wg.Done(); c.runClaimLoop(ctx) }()
 	go func() { defer wg.Done(); c.runNutchClaimLoop(ctx) }()
+	go func() { defer wg.Done(); c.runProbeClaimLoop(ctx) }()
 	go func() { defer wg.Done(); c.runHeartbeat(ctx) }()
 
 	<-ctx.Done()
@@ -232,6 +249,7 @@ func newWorker(logger *log.Logger) (*worker, error) {
 		heartbeatInterval: time.Duration(envInt("COMMON_CRAWL_HEARTBEAT_SECONDS", defaultHeartbeatSeconds)) * time.Second,
 		wake:              make(chan struct{}, 1),
 		nutchWake:         make(chan struct{}, 1),
+		probeWake:         make(chan struct{}, 1),
 		state:             jobstore.WorkerStarting,
 		startedAt:         time.Now(),
 	}
@@ -358,14 +376,9 @@ func (c *worker) runHeartbeat(ctx context.Context) {
 			return
 		case <-ticker.C:
 			c.mu.Lock()
-			state, job, lastWrite := c.state, c.currentJob, c.lastDBWrite
+			state, job := c.state, c.currentJob
 			c.mu.Unlock()
 
-			// A recent progress write is a heartbeat. Skipping the redundant
-			// one keeps background writes rare.
-			if time.Since(lastWrite) < c.heartbeatInterval {
-				continue
-			}
 			if err := c.store.Heartbeat(ctx, c.workerID, state, job); err != nil {
 				c.logger.Printf("heartbeat failed: %v", err)
 				continue
@@ -379,6 +392,14 @@ func (c *worker) runHeartbeat(ctx context.Context) {
 func (c *worker) kick() {
 	select {
 	case c.wake <- struct{}{}:
+	default:
+	}
+}
+
+// kickProbe wakes the probe-only claim loop.
+func (c *worker) kickProbe() {
+	select {
+	case c.probeWake <- struct{}{}:
 	default:
 	}
 }
@@ -443,4 +464,61 @@ func envInt(key string, fallback int) int {
 		return fallback
 	}
 	return n
+}
+
+// duplicateInstancePID scans /proc for another process running this binary
+// with the same --env-file argument. Returns the PID if found, 0 otherwise.
+// Errors reading /proc are silently ignored — a failed check is not a reason
+// to refuse to start.
+func duplicateInstancePID(envFile string) (int, error) {
+	absEnvFile, err := filepath.Abs(envFile)
+	if err != nil {
+		absEnvFile = envFile
+	}
+	self := os.Getpid()
+	selfExe := filepath.Base(os.Args[0])
+
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return 0, err
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil || pid == self {
+			continue
+		}
+		raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+		if err != nil {
+			continue
+		}
+		// cmdline fields are NUL-separated; trailing NUL gives an empty last element.
+		args := strings.Split(strings.TrimRight(string(raw), "\x00"), "\x00")
+		if len(args) == 0 || filepath.Base(args[0]) != selfExe {
+			continue
+		}
+		for i, a := range args {
+			var val string
+			switch {
+			case (a == "--env-file" || a == "-env-file") && i+1 < len(args):
+				val = args[i+1]
+			case strings.HasPrefix(a, "--env-file="):
+				val = strings.TrimPrefix(a, "--env-file=")
+			case strings.HasPrefix(a, "-env-file="):
+				val = strings.TrimPrefix(a, "-env-file=")
+			default:
+				continue
+			}
+			absVal, err := filepath.Abs(val)
+			if err != nil {
+				absVal = val
+			}
+			if absVal == absEnvFile {
+				return pid, nil
+			}
+		}
+	}
+	return 0, nil
 }

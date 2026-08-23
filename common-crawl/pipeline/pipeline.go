@@ -26,12 +26,14 @@ import (
 // Stage names. These match the ENUM values in common_crawl_job.stage and
 // common_crawl_job_log.stage — do not change one without the other.
 const (
-	StageProbe    = "probe"
-	StageCDXList  = "cdx_list"
-	StageWARCList = "warc_list"
-	StageDownload = "download"
-	StageIngest   = "ingest"
-	StageRetopic  = "retopic"
+	StageProbe      = "probe"
+	StageCDXList    = "cdx_list"
+	StageWARCList   = "warc_list"
+	StageDownload   = "download"
+	StageIngest     = "ingest"
+	StageRetopic    = "retopic"
+	StageNotPresent = "not_present" // probe: domain absent from this crawl (not an error)
+	StagePartial    = "partial"     // import: completed but some segments had download errors
 )
 
 // Log levels, matching common_crawl_job_log.level.

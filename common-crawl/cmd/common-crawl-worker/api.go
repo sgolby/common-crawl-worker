@@ -167,6 +167,7 @@ func (c *worker) handleStatus(w http.ResponseWriter, r *http.Request) {
 func (c *worker) handlePoll(w http.ResponseWriter, r *http.Request) {
 	c.kick()
 	c.kickNutch()
+	c.kickProbe()
 	writeJSON(w, map[string]any{"ok": true, "woken": true})
 }
 
