@@ -34,10 +34,11 @@ const (
 
 // Job types, matching common_crawl_job.job_type.
 const (
-	TypeProbe     = "probe"
-	TypeImport    = "import"
-	TypeImportURL = "import_url"
-	TypeRetopic   = "retopic"
+	TypeProbe      = "probe"
+	TypeImport     = "import"
+	TypeImportURL  = "import_url"
+	TypeRetopic    = "retopic"
+	TypeCDXVerify  = "cdx_verify" // probe + CDX listing only; no WARC download
 )
 
 // Worker states, matching common_crawl_worker.state.
@@ -100,12 +101,59 @@ func (s *Store) DB() *sql.DB { return s.db }
 // Claiming
 // ---------------------------------------------------------------------------
 
+// WorkerConfig is one row of common_crawl_worker_config.
+// A nil pointer means no row exists for the worker — default behaviour applies.
+type WorkerConfig struct {
+	WorkerID     string
+	APISecret    string
+	Capabilities []string // nil = all types; non-nil = only claim these types
+	Enabled      bool
+}
+
+// LoadWorkerConfig returns the config row for workerID, or nil if none exists.
+func (s *Store) LoadWorkerConfig(ctx context.Context, workerID string) (*WorkerConfig, error) {
+	var apiSecret, caps sql.NullString
+	var enabled bool
+	err := s.db.QueryRowContext(ctx, `/* worker */
+		SELECT api_secret, capabilities, enabled
+		  FROM common_crawl_worker_config
+		 WHERE worker_id = ?`, workerID).
+		Scan(&apiSecret, &caps, &enabled)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("load worker config: %w", err)
+	}
+	cfg := &WorkerConfig{
+		WorkerID:  workerID,
+		APISecret: apiSecret.String,
+		Enabled:   enabled,
+	}
+	if caps.String != "" && caps.String != "*" {
+		for _, t := range strings.Split(caps.String, ",") {
+			if t = strings.TrimSpace(t); t != "" {
+				cfg.Capabilities = append(cfg.Capabilities, t)
+			}
+		}
+	}
+	return cfg, nil
+}
+
 // ClaimNext takes the highest-priority queued job and marks it running.
 //
 // FOR UPDATE SKIP LOCKED is what makes several workers safe against each
 // other: a row another worker is already claiming is stepped over rather than
 // waited on. Returns nil with no error when the queue is empty.
-func (s *Store) ClaimNext(ctx context.Context, workerID string) (*Job, error) {
+//
+// acceptedTypes restricts which job_type values are claimed. When nil, all
+// non-probe types are eligible (preserving the original behaviour). When
+// non-nil and empty, nothing is claimed and nil is returned immediately.
+func (s *Store) ClaimNext(ctx context.Context, workerID string, acceptedTypes []string) (*Job, error) {
+	if acceptedTypes != nil && len(acceptedTypes) == 0 {
+		return nil, nil
+	}
+
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, fmt.Errorf("claim: begin: %w", err)
@@ -121,13 +169,31 @@ func (s *Store) ClaimNext(ctx context.Context, workerID string) (*Job, error) {
 	// Probe jobs are intentionally excluded here: they are claimed by the
 	// dedicated probe loop (ClaimNextOfType) so they never block behind a
 	// multi-hour download in this loop.
-	err = tx.QueryRowContext(ctx, `/* worker-poll */
+	var q string
+	var qArgs []any
+	if acceptedTypes == nil {
+		q = `/* worker-poll */
 		SELECT id, job_type, stage, domain, url, crawl_id, topic, max_segments, priority, requested_by
 		  FROM common_crawl_job
 		 WHERE state = 'queued' AND job_type != 'probe'
 		 ORDER BY priority DESC, id
 		 LIMIT 1
-		 FOR UPDATE SKIP LOCKED`).
+		 FOR UPDATE SKIP LOCKED`
+	} else {
+		ph := strings.Repeat("?,", len(acceptedTypes))
+		q = `/* worker-poll */
+		SELECT id, job_type, stage, domain, url, crawl_id, topic, max_segments, priority, requested_by
+		  FROM common_crawl_job
+		 WHERE state = 'queued' AND job_type IN (` + ph[:len(ph)-1] + `)
+		 ORDER BY priority DESC, id
+		 LIMIT 1
+		 FOR UPDATE SKIP LOCKED`
+		for _, t := range acceptedTypes {
+			qArgs = append(qArgs, t)
+		}
+	}
+
+	err = tx.QueryRowContext(ctx, q, qArgs...).
 		Scan(&j.ID, &j.JobType, &stage, &j.Domain, &jobURL, &crawlID, &topic, &maxSegments, &j.Priority, &requestedBy)
 
 	if err == sql.ErrNoRows {
@@ -554,6 +620,36 @@ func (s *Store) WriteProbeCache(ctx context.Context, row ProbeCacheRow) error {
 		nullIfEmpty(row.SampleTimestamp), row.ProbeTime, now, now)
 	if err != nil {
 		return fmt.Errorf("probe cache: insert: %w", err)
+	}
+	return nil
+}
+
+// UpdateProbeCacheCDXRecords records the actual CDX record count obtained from
+// the CDX listing download into the probe cache row.
+func (s *Store) UpdateProbeCacheCDXRecords(ctx context.Context, crawlID, host string, n int64) error {
+	key := ProbeKey(crawlID, host)
+	_, err := s.db.ExecContext(ctx, `/* worker */
+		UPDATE common_crawl_probe_cache
+		   SET cdx_records = ?, update_time = ?
+		 WHERE probe_key = ?`,
+		n, time.Now(), key)
+	if err != nil {
+		return fmt.Errorf("probe cache: set cdx_records: %w", err)
+	}
+	return nil
+}
+
+// MarkProbeCacheNotInCrawl sets in_crawl=0 when a CDX listing confirms the
+// domain has no pages in the crawl despite the probe saying otherwise.
+func (s *Store) MarkProbeCacheNotInCrawl(ctx context.Context, crawlID, host string) error {
+	key := ProbeKey(crawlID, host)
+	_, err := s.db.ExecContext(ctx, `/* worker */
+		UPDATE common_crawl_probe_cache
+		   SET in_crawl = 0, update_time = ?
+		 WHERE probe_key = ?`,
+		time.Now(), key)
+	if err != nil {
+		return fmt.Errorf("probe cache: mark not-in-crawl: %w", err)
 	}
 	return nil
 }

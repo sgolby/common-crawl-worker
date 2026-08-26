@@ -33,6 +33,7 @@ const (
 	StageIngest     = "ingest"
 	StageRetopic    = "retopic"
 	StageNotPresent = "not_present" // probe: domain absent from this crawl (not an error)
+	StageZeroPages  = "zero_pages"  // cdx_verify: domain absent or has 0 pages in this crawl
 	StagePartial    = "partial"     // import: completed but some segments had download errors
 )
 
@@ -199,6 +200,24 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 	case <-t.C:
 		return nil
 	}
+}
+
+// FormatDuration formats a duration as a human-readable string for log lines.
+func FormatDuration(d time.Duration) string {
+	d = d.Round(time.Millisecond)
+	if d < time.Second {
+		return fmt.Sprintf("%dms", d.Milliseconds())
+	}
+	if d < time.Minute {
+		return fmt.Sprintf("%.1fs", d.Seconds())
+	}
+	h := int(d.Hours())
+	m := int(d.Minutes()) % 60
+	s := int(d.Seconds()) % 60
+	if h > 0 {
+		return fmt.Sprintf("%dh%02dm%02ds", h, m, s)
+	}
+	return fmt.Sprintf("%dm%02ds", m, s)
 }
 
 // commaInt formats an integer with thousands separators, for log lines.

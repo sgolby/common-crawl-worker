@@ -87,6 +87,7 @@ func (c *worker) startAPI() *http.Server {
 	mux.HandleFunc("POST /jobs/{id}/cancel", c.auth(c.handleCancel))
 	mux.HandleFunc("POST /drain", c.auth(c.handleDrain))
 	mux.HandleFunc("POST /resume", c.auth(c.handleResume))
+	mux.HandleFunc("POST /config/reload", c.auth(c.handleConfigReload))
 
 	srv := &http.Server{
 		Addr:              c.apiAddr,
@@ -239,6 +240,27 @@ func (c *worker) handleResume(w http.ResponseWriter, r *http.Request) {
 
 	c.kick()
 	writeJSON(w, map[string]any{"ok": true, "draining": false})
+}
+
+func (c *worker) handleConfigReload(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	if err := c.reloadConfig(ctx); err != nil {
+		c.logger.Printf("config reload via API failed: %v", err)
+		http.Error(w, `{"error":"reload failed"}`, http.StatusInternalServerError)
+		return
+	}
+	c.kick()
+	c.kickProbe()
+	c.configMu.RLock()
+	caps := c.capabilities
+	enabled := c.enabled
+	c.configMu.RUnlock()
+	writeJSON(w, map[string]any{
+		"ok":           true,
+		"enabled":      enabled,
+		"capabilities": caps,
+	})
 }
 
 func writeJSON(w http.ResponseWriter, v any) {

@@ -132,6 +132,11 @@ type worker struct {
 	// and does not interfere with the main import loop.
 	probeCurrentJob    uint64
 	probeCancelCurrent context.CancelFunc
+
+	// configMu guards capabilities and enabled, which are reloaded at runtime.
+	configMu     sync.RWMutex
+	capabilities []string // nil = all non-probe types; non-nil = only these types
+	enabled      bool     // false = stop claiming new jobs
 }
 
 func main() {
@@ -252,8 +257,30 @@ func newWorker(logger *log.Logger) (*worker, error) {
 		probeWake:         make(chan struct{}, 1),
 		state:             jobstore.WorkerStarting,
 		startedAt:         time.Now(),
+		enabled:           true,
 	}
 	c.apiAddr = apiAddr
+
+	// Load per-worker config from common_crawl_worker_config. If a row exists,
+	// its api_secret overrides the env var and its capabilities restrict what
+	// jobs this worker will claim.
+	startCtx, startCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer startCancel()
+	if cfg, err := c.store.LoadWorkerConfig(startCtx, workerID); err != nil {
+		logger.Printf("WARNING: could not load worker config from DB: %v", err)
+	} else if cfg != nil {
+		c.capabilities = cfg.Capabilities
+		c.enabled = cfg.Enabled
+		if cfg.APISecret != "" {
+			c.secret = cfg.APISecret
+		}
+		if !cfg.Enabled {
+			logger.Printf("WARNING: this worker is marked disabled in common_crawl_worker_config — it will not claim jobs")
+		}
+		if len(cfg.Capabilities) > 0 {
+			logger.Printf("capabilities restricted to: %s", strings.Join(cfg.Capabilities, ", "))
+		}
+	}
 
 	if c.secret == "" {
 		logger.Printf("WARNING: COMMON_CRAWL_API_SECRET is not set — the control API is unauthenticated. " +
@@ -309,6 +336,75 @@ func pipelineConfigFromEnv() (pipeline.Config, error) {
 	return cfg, nil
 }
 
+// reloadConfig re-reads this worker's row from common_crawl_worker_config and
+// updates capabilities and enabled in memory. Called on the poll tick and from
+// the /config/reload control API endpoint.
+func (c *worker) reloadConfig(ctx context.Context) error {
+	cfg, err := c.store.LoadWorkerConfig(ctx, c.workerID)
+	if err != nil {
+		return err
+	}
+	c.configMu.Lock()
+	if cfg == nil {
+		c.capabilities = nil
+		c.enabled = true
+	} else {
+		c.capabilities = cfg.Capabilities
+		c.enabled = cfg.Enabled
+		if cfg.APISecret != "" {
+			c.secret = cfg.APISecret
+		}
+	}
+	c.configMu.Unlock()
+	return nil
+}
+
+// importAcceptedTypes returns the job types the import loop should claim.
+// Returns nil when capabilities is unrestricted (claim all non-probe types).
+// Returns a non-nil slice (possibly empty) when capabilities are set.
+func (c *worker) importAcceptedTypes() []string {
+	c.configMu.RLock()
+	caps := c.capabilities
+	c.configMu.RUnlock()
+	if caps == nil {
+		return nil
+	}
+	capSet := make(map[string]bool, len(caps))
+	for _, t := range caps {
+		capSet[t] = true
+	}
+	var out []string
+	for _, t := range []string{jobstore.TypeImport, jobstore.TypeImportURL, jobstore.TypeRetopic, jobstore.TypeCDXVerify} {
+		if capSet[t] {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// canRunProbe reports whether this worker should claim probe jobs.
+func (c *worker) canRunProbe() bool {
+	c.configMu.RLock()
+	caps := c.capabilities
+	c.configMu.RUnlock()
+	if caps == nil {
+		return true
+	}
+	for _, t := range caps {
+		if t == jobstore.TypeProbe {
+			return true
+		}
+	}
+	return false
+}
+
+// isEnabled reports whether this worker is allowed to claim new jobs.
+func (c *worker) isEnabled() bool {
+	c.configMu.RLock()
+	defer c.configMu.RUnlock()
+	return c.enabled
+}
+
 // runClaimLoop is the worker's main loop. It waits for a kick or the poll
 // timer, then drains the queue until it is empty.
 func (c *worker) runClaimLoop(ctx context.Context) {
@@ -326,6 +422,11 @@ func (c *worker) runClaimLoop(ctx context.Context) {
 		case <-c.wake:
 			c.drainQueue(ctx)
 		case <-ticker.C:
+			// Re-read capabilities/enabled from the config table on each tick so
+			// Admin changes take effect without a restart.
+			if err := c.reloadConfig(ctx); err != nil {
+				c.logger.Printf("config reload failed: %v", err)
+			}
 			// The poll is also when abandoned work gets picked back up.
 			if n, err := c.store.ReclaimAbandoned(ctx, staleWorkerAfter); err != nil {
 				c.logger.Printf("reclaim check failed: %v", err)
@@ -347,8 +448,12 @@ func (c *worker) drainQueue(ctx context.Context) {
 		if c.isDraining() {
 			return
 		}
+		if !c.isEnabled() {
+			return
+		}
 
-		job, err := c.store.ClaimNext(ctx, c.workerID)
+		accepted := c.importAcceptedTypes()
+		job, err := c.store.ClaimNext(ctx, c.workerID, accepted)
 		if err != nil {
 			c.logger.Printf("claim failed: %v", err)
 			_ = c.store.SetWorkerError(ctx, c.workerID, err.Error())

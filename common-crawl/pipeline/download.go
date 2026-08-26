@@ -33,6 +33,8 @@ type DownloadResult struct {
 	Downloaded int // newly fetched this run
 	Skipped    int // already present at the right size
 	Failed     int
+	TotalBytes int64         // bytes actually transferred this run (newly downloaded only)
+	Elapsed    time.Duration // wall time for the whole download stage
 }
 
 // DownloadSegments fetches the segments listed for crawl + host into
@@ -73,6 +75,10 @@ func DownloadSegments(ctx context.Context, cfg Config, lg Logger, crawl, target 
 
 	client := &http.Client{Timeout: downloadTimeout}
 
+	jobStart := time.Now()
+	var windowBytes int64
+	windowStart := jobStart
+
 	for i, seg := range segments {
 		if err := checkCancelled(ctx); err != nil {
 			return res, err
@@ -96,6 +102,7 @@ func DownloadSegments(ctx context.Context, cfg Config, lg Logger, crawl, target 
 			continue
 		}
 
+		segStart := time.Now()
 		if err := downloadSegment(ctx, client, cfg, seg, outPath); err != nil {
 			if ctx.Err() != nil {
 				return res, ctx.Err()
@@ -105,18 +112,35 @@ func DownloadSegments(ctx context.Context, cfg Config, lg Logger, crawl, target 
 			continue
 		}
 
+		segElapsed := time.Since(segStart)
 		res.Downloaded++
+		res.TotalBytes += seg.Length
+		windowBytes += seg.Length
 		report(onProgress, StageDownload, res.Downloaded+res.Skipped, total)
 
-		// A progress line every segment would drown the log on a large domain.
 		if res.Downloaded%25 == 0 {
-			logf(lg, LevelInfo, StageDownload, "%s downloaded, %s already present",
-				commaInt(res.Downloaded), commaInt(res.Skipped))
+			windowElapsed := time.Since(windowStart)
+			var mbps float64
+			if windowElapsed.Seconds() > 0 {
+				mbps = float64(windowBytes) / windowElapsed.Seconds() / 1e6
+			}
+			logf(lg, LevelInfo, StageDownload, "%s downloaded, %s present — last segment %.1f MB in %s (%.2f MB/s avg over last 25)",
+				commaInt(res.Downloaded), commaInt(res.Skipped),
+				float64(seg.Length)/1e6, FormatDuration(segElapsed), mbps)
+			windowBytes = 0
+			windowStart = time.Now()
 		}
 	}
 
-	logf(lg, LevelInfo, StageDownload, "download finished — %d new, %d already present, %d failed",
-		res.Downloaded, res.Skipped, res.Failed)
+	res.Elapsed = time.Since(jobStart)
+	var speedStr string
+	if res.Elapsed.Seconds() > 0 && res.TotalBytes > 0 {
+		mbps := float64(res.TotalBytes) / res.Elapsed.Seconds() / 1e6
+		speedStr = fmt.Sprintf(" — %.2f GB transferred in %s (%.2f MB/s avg)",
+			float64(res.TotalBytes)/1e9, FormatDuration(res.Elapsed), mbps)
+	}
+	logf(lg, LevelInfo, StageDownload, "download finished — %d new, %d already present, %d failed%s",
+		res.Downloaded, res.Skipped, res.Failed, speedStr)
 
 	return res, nil
 }

@@ -58,6 +58,8 @@ func (c *worker) runJob(ctx context.Context, job *jobstore.Job) {
 		err = c.runImportURLJob(jobCtx, job, lg)
 	case jobstore.TypeRetopic:
 		err = c.runRetopicJob(jobCtx, job, lg)
+	case jobstore.TypeCDXVerify:
+		err = c.runCDXVerifyJob(jobCtx, job, lg)
 	default:
 		err = fmt.Errorf("unknown job type %q", job.JobType)
 	}
@@ -120,6 +122,9 @@ func (c *worker) runProbeClaimLoop(ctx context.Context) {
 func (c *worker) drainProbeQueue(ctx context.Context) {
 	for {
 		if ctx.Err() != nil {
+			return
+		}
+		if !c.isEnabled() || !c.canRunProbe() {
 			return
 		}
 
@@ -256,14 +261,18 @@ func (c *worker) probeAndCache(ctx context.Context, job *jobstore.Job, lg pipeli
 // runImportJob is the full pipeline: probe, list, build the segment list,
 // download, then index.
 func (c *worker) runImportJob(ctx context.Context, job *jobstore.Job, lg pipeline.Logger) error {
+	jobStart := time.Now()
+
 	crawl, err := c.resolveCrawl(ctx, job, lg)
 	if err != nil {
 		return err
 	}
 
+	probeStart := time.Now()
 	if err := c.probeAndCache(ctx, job, lg, crawl, job.Domain); err != nil {
 		return err
 	}
+	probeElapsed := time.Since(probeStart)
 
 	// ---- CDX listing -----------------------------------------------------
 	c.setStage(ctx, job.ID, pipeline.StageCDXList)
@@ -271,16 +280,21 @@ func (c *worker) runImportJob(ctx context.Context, job *jobstore.Job, lg pipelin
 		return err
 	}
 
+	cdxStart := time.Now()
 	records, err := pipeline.ListCDX(ctx, c.cfg, lg, crawl, job.Domain, c.progressWriter(ctx, job.ID))
 	if err != nil {
 		return fmt.Errorf("listing the index for %s: %w", job.Domain, err)
 	}
+	cdxElapsed := time.Since(cdxStart)
 	n := int64(records)
 	_ = c.store.UpdateCounters(ctx, job.ID, jobstore.Counters{CDXRecords: &n})
 	c.noteDBWrite()
 
 	if records == 0 {
 		lg.Log(pipeline.LevelWarn, pipeline.StageCDXList, "no HTML pages found in CDX listing for "+job.Domain+" — domain may not be in this crawl")
+		if err := c.store.MarkProbeCacheNotInCrawl(ctx, crawl, job.Domain); err != nil {
+			lg.Log(pipeline.LevelWarn, pipeline.StageCDXList, "could not update probe cache in_crawl: "+err.Error())
+		}
 		return nil
 	}
 
@@ -335,8 +349,10 @@ func (c *worker) runImportJob(ctx context.Context, job *jobstore.Job, lg pipelin
 		opts.Resolver = pipeline.NewTopicResolver(c.db)
 	}
 
+	ingestStart := time.Now()
 	ing, err := pipeline.IngestToSolr(ctx, c.cfg, lg, crawl, job.Domain, opts,
 		c.progressWriter(ctx, job.ID))
+	ingestElapsed := time.Since(ingestStart)
 
 	indexed, failed := ing.Indexed, ing.Failed
 	_ = c.store.UpdateCounters(ctx, job.ID, jobstore.Counters{
@@ -348,10 +364,77 @@ func (c *worker) runImportJob(ctx context.Context, job *jobstore.Job, lg pipelin
 	if err != nil {
 		return fmt.Errorf("indexing %s: %w", job.Domain, err)
 	}
+
+	// ---- Summary ---------------------------------------------------------
+	totalElapsed := time.Since(jobStart)
+	var dlSpeed string
+	if dl.Elapsed.Seconds() > 0 && dl.TotalBytes > 0 {
+		mbps := float64(dl.TotalBytes) / dl.Elapsed.Seconds() / 1e6
+		dlSpeed = fmt.Sprintf("%.2f GB @ %.2f MB/s", float64(dl.TotalBytes)/1e9, mbps)
+	} else {
+		dlSpeed = fmt.Sprintf("%d segments (skipped/cached)", dl.Skipped)
+	}
+	lg.Log(pipeline.LevelInfo, "", fmt.Sprintf(
+		"=== summary: probe %s | cdx_list %s | download %s (%s) | ingest %s | total %s — %d indexed, %d failed ===",
+		pipeline.FormatDuration(probeElapsed),
+		pipeline.FormatDuration(cdxElapsed),
+		pipeline.FormatDuration(dl.Elapsed),
+		dlSpeed,
+		pipeline.FormatDuration(ingestElapsed),
+		pipeline.FormatDuration(totalElapsed),
+		ing.Indexed, ing.Failed,
+	))
+
 	if ing.Failed > 0 {
 		lg.Log(pipeline.LevelWarn, pipeline.StagePartial,
 			fmt.Sprintf("%d segment(s) could not be downloaded — %d indexed, %d failed", ing.Failed, ing.Indexed, ing.Failed))
 		c.setStage(ctx, job.ID, pipeline.StagePartial)
+	}
+	return nil
+}
+
+// runCDXVerifyJob runs probe + CDX listing only. If the listing returns 0
+// records the domain is marked not-in-crawl; otherwise the count is stored on
+// the probe cache row. No WARC segments are downloaded.
+func (c *worker) runCDXVerifyJob(ctx context.Context, job *jobstore.Job, lg pipeline.Logger) error {
+	crawl, err := c.resolveCrawl(ctx, job, lg)
+	if err != nil {
+		return err
+	}
+
+	if err := c.probeAndCache(ctx, job, lg, crawl, job.Domain); err != nil {
+		if strings.Contains(err.Error(), "is not present in") {
+			lg.Log(pipeline.LevelInfo, pipeline.StageZeroPages, err.Error())
+			c.setStage(ctx, job.ID, pipeline.StageZeroPages)
+			return nil
+		}
+		return err
+	}
+
+	c.setStage(ctx, job.ID, pipeline.StageCDXList)
+	if err := c.checkCancel(ctx, job.ID); err != nil {
+		return err
+	}
+
+	records, err := pipeline.ListCDX(ctx, c.cfg, lg, crawl, job.Domain, c.progressWriter(ctx, job.ID))
+	if err != nil {
+		return fmt.Errorf("listing the index for %s: %w", job.Domain, err)
+	}
+	n := int64(records)
+	_ = c.store.UpdateCounters(ctx, job.ID, jobstore.Counters{CDXRecords: &n})
+	c.noteDBWrite()
+
+	if records == 0 {
+		lg.Log(pipeline.LevelWarn, pipeline.StageZeroPages, "no HTML pages found in CDX listing for "+job.Domain+" — marking not in crawl")
+		c.setStage(ctx, job.ID, pipeline.StageZeroPages)
+		if err := c.store.MarkProbeCacheNotInCrawl(ctx, crawl, job.Domain); err != nil {
+			lg.Log(pipeline.LevelWarn, pipeline.StageZeroPages, "could not update probe cache in_crawl: "+err.Error())
+		}
+		return nil
+	}
+
+	if err := c.store.UpdateProbeCacheCDXRecords(ctx, crawl, job.Domain, n); err != nil {
+		lg.Log(pipeline.LevelWarn, pipeline.StageCDXList, "could not update probe cache cdx_records: "+err.Error())
 	}
 	return nil
 }
