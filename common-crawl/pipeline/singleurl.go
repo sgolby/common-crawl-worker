@@ -339,7 +339,8 @@ func DownloadOneSegment(ctx context.Context, cfg Config, lg Logger, crawl, host 
 
 	logf(lg, LevelInfo, StageDownload, "downloading %s", seg.Filename)
 	client := &http.Client{Timeout: downloadTimeout}
-	if err := downloadSegment(ctx, client, cfg, seg, outPath); err != nil {
+	_, err = downloadSegment(ctx, client, cfg, seg, outPath)
+	if err != nil {
 		return "", err
 	}
 	return outPath, nil
@@ -367,13 +368,13 @@ func IngestOneSegment(ctx context.Context, cfg Config, lg Logger, path string, o
 	if title == "" && content == "" {
 		return fmt.Errorf("no extractable title or text in the page")
 	}
-	htmlStr     := string(htmlBytes)
+	htmlStr := string(htmlBytes)
 	description := extractMetaDescription(htmlStr)
-	keywords    := extractMetaKeywords(htmlStr)
-	outlinks    := extractOutlinks(htmlStr, targetURL)
-	lang        := detectLanguage(content)
-	tld         := extractTLD(targetURL)
-	summary     := Summarize(content)
+	keywords := extractMetaKeywords(htmlStr)
+	outlinks := extractOutlinks(htmlStr, targetURL)
+	lang := detectLanguage(content)
+	tld := extractTLD(targetURL)
+	summary := Summarize(content)
 
 	topic := opts.Topic
 	if topic == "" {

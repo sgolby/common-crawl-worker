@@ -46,20 +46,23 @@ func (c *worker) runJob(ctx context.Context, job *jobstore.Job) {
 
 	c.logger.Printf("job %d: %s %s", job.ID, job.JobType, job.Domain)
 	lg := c.jobLogger(jobCtx, job.ID)
-	lg.Log(pipeline.LevelInfo, "", fmt.Sprintf("starting %s for %s", job.JobType, job.Domain))
+	lg.Log(pipeline.LevelInfo, "", fmt.Sprintf("starting %s for %s on %s", job.JobType, job.Domain, c.workerID))
 
-	var err error
+	var (
+		summary string
+		err     error
+	)
 	switch job.JobType {
 	case jobstore.TypeProbe:
-		err = c.runProbeJob(jobCtx, job, lg)
+		summary, err = c.runProbeJob(jobCtx, job, lg)
 	case jobstore.TypeImport:
-		err = c.runImportJob(jobCtx, job, lg)
+		summary, err = c.runImportJob(jobCtx, job, lg)
 	case jobstore.TypeImportURL:
-		err = c.runImportURLJob(jobCtx, job, lg)
+		summary, err = c.runImportURLJob(jobCtx, job, lg)
 	case jobstore.TypeRetopic:
-		err = c.runRetopicJob(jobCtx, job, lg)
+		summary, err = c.runRetopicJob(jobCtx, job, lg)
 	case jobstore.TypeCDXVerify:
-		err = c.runCDXVerifyJob(jobCtx, job, lg)
+		summary, err = c.runCDXVerifyJob(jobCtx, job, lg)
 	default:
 		err = fmt.Errorf("unknown job type %q", job.JobType)
 	}
@@ -83,7 +86,11 @@ func (c *worker) runJob(ctx context.Context, job *jobstore.Job) {
 		return
 	}
 
-	lg.Log(pipeline.LevelInfo, "", "finished")
+	finishedMsg := "finished on " + c.workerID
+	if summary != "" {
+		finishedMsg += ". " + summary
+	}
+	lg.Log(pipeline.LevelInfo, "", finishedMsg)
 	if err := c.store.Finish(context.Background(), job.ID); err != nil {
 		c.logger.Printf("job %d: could not mark done: %v", job.ID, err)
 	}
@@ -119,6 +126,12 @@ func (c *worker) runProbeClaimLoop(ctx context.Context) {
 	}
 }
 
+// probeTypes is the set of lightweight, read-only job types that should never
+// be blocked behind a long-running import. cdx_verify is identical in character
+// to probe: it reads the CDX index and writes to probe_cache, completing in
+// seconds. Putting both here keeps them independent of the import loop.
+var probeTypes = []string{jobstore.TypeProbe, jobstore.TypeCDXVerify}
+
 func (c *worker) drainProbeQueue(ctx context.Context) {
 	for {
 		if ctx.Err() != nil {
@@ -128,7 +141,7 @@ func (c *worker) drainProbeQueue(ctx context.Context) {
 			return
 		}
 
-		job, err := c.store.ClaimNextOfType(ctx, c.workerID, jobstore.TypeProbe)
+		job, err := c.store.ClaimNext(ctx, c.workerID, probeTypes)
 		if err != nil {
 			c.logger.Printf("probe claim failed: %v", err)
 			return
@@ -159,11 +172,18 @@ func (c *worker) runProbeJobTracked(ctx context.Context, job *jobstore.Job) {
 		c.mu.Unlock()
 	}()
 
-	c.logger.Printf("probe job %d: %s", job.ID, job.Domain)
+	c.logger.Printf("probe loop job %d: %s %s", job.ID, job.JobType, job.Domain)
 	lg := c.jobLogger(jobCtx, job.ID)
-	lg.Log(pipeline.LevelInfo, "", fmt.Sprintf("starting probe for %s", job.Domain))
+	lg.Log(pipeline.LevelInfo, "", fmt.Sprintf("starting %s for %s on %s", job.JobType, job.Domain, c.workerID))
 
-	err := c.runProbeJob(jobCtx, job, lg)
+	var summary string
+	var err error
+	switch job.JobType {
+	case jobstore.TypeCDXVerify:
+		summary, err = c.runCDXVerifyJob(jobCtx, job, lg)
+	default:
+		summary, err = c.runProbeJob(jobCtx, job, lg)
+	}
 
 	if errors.Is(err, context.Canceled) || jobCtx.Err() != nil {
 		lg.Log(pipeline.LevelWarn, "", "probe job cancelled")
@@ -182,7 +202,11 @@ func (c *worker) runProbeJobTracked(ctx context.Context, job *jobstore.Job) {
 		return
 	}
 
-	lg.Log(pipeline.LevelInfo, "", "finished")
+	finishedMsg := "finished on " + c.workerID
+	if summary != "" {
+		finishedMsg += ". " + summary
+	}
+	lg.Log(pipeline.LevelInfo, "", finishedMsg)
 	if ferr := c.store.Finish(context.Background(), job.ID); ferr != nil {
 		c.logger.Printf("probe job %d: could not mark done: %v", job.ID, ferr)
 	}
@@ -196,19 +220,22 @@ func (c *worker) runProbeJobTracked(ctx context.Context, job *jobstore.Job) {
 // runProbeJob answers "is this domain in Common Crawl, and roughly how big".
 // The result is written to the probe cache, so the Admin interface can answer
 // the same question instantly next time without involving a worker at all.
-func (c *worker) runProbeJob(ctx context.Context, job *jobstore.Job, lg pipeline.Logger) error {
+func (c *worker) runProbeJob(ctx context.Context, job *jobstore.Job, lg pipeline.Logger) (string, error) {
 	crawl, err := c.resolveCrawl(ctx, job, lg)
 	if err != nil {
-		return err
+		return "", err
 	}
-	err = c.probeAndCache(ctx, job, lg, crawl, job.Domain)
+	res, err := c.probeAndCache(ctx, job, lg, crawl, job.Domain)
 	if err != nil && strings.Contains(err.Error(), "is not present in") {
 		// Absent from the crawl is a valid probe answer, not a job failure.
 		lg.Log(pipeline.LevelInfo, pipeline.StageNotPresent, err.Error())
 		c.setStage(ctx, job.ID, pipeline.StageNotPresent)
-		return nil
+		return fmt.Sprintf("%s not in %s", job.Domain, crawl), nil
 	}
-	return err
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%s in %s: %d block(s)", job.Domain, crawl, res.Blocks), nil
 }
 
 // probeAndCache runs a Common Crawl probe for host, writes it to
@@ -216,12 +243,12 @@ func (c *worker) runProbeJob(ctx context.Context, job *jobstore.Job, lg pipeline
 // every job type that touches Common Crawl, so a domain is never collected
 // without also landing in the probe cache. Returns an error (aborting the
 // caller) if the probe finds the domain is not present in the crawl.
-func (c *worker) probeAndCache(ctx context.Context, job *jobstore.Job, lg pipeline.Logger, crawl, host string) error {
+func (c *worker) probeAndCache(ctx context.Context, job *jobstore.Job, lg pipeline.Logger, crawl, host string) (pipeline.ProbeResult, error) {
 	c.setStage(ctx, job.ID, pipeline.StageProbe)
 
 	res, err := pipeline.Probe(ctx, c.cfg, lg, crawl, host)
 	if err != nil {
-		return err
+		return res, err
 	}
 
 	pages := res.Pages
@@ -253,37 +280,37 @@ func (c *worker) probeAndCache(ctx context.Context, job *jobstore.Job, lg pipeli
 	}
 
 	if !res.InCrawl {
-		return fmt.Errorf("%s is not present in %s", res.Host, res.CrawlID)
+		return res, fmt.Errorf("%s is not present in %s", res.Host, res.CrawlID)
 	}
-	return nil
+	return res, nil
 }
 
 // runImportJob is the full pipeline: probe, list, build the segment list,
 // download, then index.
-func (c *worker) runImportJob(ctx context.Context, job *jobstore.Job, lg pipeline.Logger) error {
+func (c *worker) runImportJob(ctx context.Context, job *jobstore.Job, lg pipeline.Logger) (string, error) {
 	jobStart := time.Now()
 
 	crawl, err := c.resolveCrawl(ctx, job, lg)
 	if err != nil {
-		return err
+		return "", err
 	}
 
 	probeStart := time.Now()
-	if err := c.probeAndCache(ctx, job, lg, crawl, job.Domain); err != nil {
-		return err
+	if _, err := c.probeAndCache(ctx, job, lg, crawl, job.Domain); err != nil {
+		return "", err
 	}
 	probeElapsed := time.Since(probeStart)
 
 	// ---- CDX listing -----------------------------------------------------
 	c.setStage(ctx, job.ID, pipeline.StageCDXList)
 	if err := c.checkCancel(ctx, job.ID); err != nil {
-		return err
+		return "", err
 	}
 
 	cdxStart := time.Now()
 	records, err := pipeline.ListCDX(ctx, c.cfg, lg, crawl, job.Domain, c.progressWriter(ctx, job.ID))
 	if err != nil {
-		return fmt.Errorf("listing the index for %s: %w", job.Domain, err)
+		return "", fmt.Errorf("listing the index for %s: %w", job.Domain, err)
 	}
 	cdxElapsed := time.Since(cdxStart)
 	n := int64(records)
@@ -295,18 +322,18 @@ func (c *worker) runImportJob(ctx context.Context, job *jobstore.Job, lg pipelin
 		if err := c.store.MarkProbeCacheNotInCrawl(ctx, crawl, job.Domain); err != nil {
 			lg.Log(pipeline.LevelWarn, pipeline.StageCDXList, "could not update probe cache in_crawl: "+err.Error())
 		}
-		return nil
+		return fmt.Sprintf("%s: 0 records in CDX", job.Domain), nil
 	}
 
 	// ---- WARC segment list ----------------------------------------------
 	c.setStage(ctx, job.ID, pipeline.StageWARCList)
 	if err := c.checkCancel(ctx, job.ID); err != nil {
-		return err
+		return "", err
 	}
 
 	segments, err := pipeline.BuildWARCList(ctx, c.cfg, lg, crawl, job.Domain, "")
 	if err != nil {
-		return fmt.Errorf("building the segment list for %s: %w", job.Domain, err)
+		return "", fmt.Errorf("building the segment list for %s: %w", job.Domain, err)
 	}
 	total := len(segments)
 	_ = c.store.UpdateCounters(ctx, job.ID, jobstore.Counters{SegmentsTotal: &total})
@@ -314,32 +341,32 @@ func (c *worker) runImportJob(ctx context.Context, job *jobstore.Job, lg pipelin
 
 	if total == 0 {
 		lg.Log(pipeline.LevelWarn, pipeline.StageWARCList, "no segments to download — nothing to import")
-		return nil
+		return fmt.Sprintf("%s: 0 segments", job.Domain), nil
 	}
 
 	// ---- Download --------------------------------------------------------
 	c.setStage(ctx, job.ID, pipeline.StageDownload)
 	if err := c.checkCancel(ctx, job.ID); err != nil {
-		return err
+		return "", err
 	}
 
 	dl, err := pipeline.DownloadSegments(ctx, c.cfg, lg, crawl, job.Domain, job.MaxSegments,
 		c.progressWriter(ctx, job.ID))
 	if err != nil {
-		return fmt.Errorf("downloading segments for %s: %w", job.Domain, err)
+		return "", fmt.Errorf("downloading segments for %s: %w", job.Domain, err)
 	}
 	done := dl.Downloaded + dl.Skipped
 	_ = c.store.UpdateCounters(ctx, job.ID, jobstore.Counters{SegmentsDone: &done})
 	c.noteDBWrite()
 
 	if done == 0 {
-		return fmt.Errorf("no segments were downloaded for %s", job.Domain)
+		return "", fmt.Errorf("no segments were downloaded for %s", job.Domain)
 	}
 
 	// ---- Ingest ----------------------------------------------------------
 	c.setStage(ctx, job.ID, pipeline.StageIngest)
 	if err := c.checkCancel(ctx, job.ID); err != nil {
-		return err
+		return "", err
 	}
 
 	opts := pipeline.IngestOptions{Topic: job.Topic, Subcollection: crawl}
@@ -362,7 +389,7 @@ func (c *worker) runImportJob(ctx context.Context, job *jobstore.Job, lg pipelin
 	c.noteDBWrite()
 
 	if err != nil {
-		return fmt.Errorf("indexing %s: %w", job.Domain, err)
+		return "", fmt.Errorf("indexing %s: %w", job.Domain, err)
 	}
 
 	// ---- Summary ---------------------------------------------------------
@@ -390,35 +417,36 @@ func (c *worker) runImportJob(ctx context.Context, job *jobstore.Job, lg pipelin
 			fmt.Sprintf("%d segment(s) could not be downloaded — %d indexed, %d failed", ing.Failed, ing.Indexed, ing.Failed))
 		c.setStage(ctx, job.ID, pipeline.StagePartial)
 	}
-	return nil
+	return fmt.Sprintf("%s in %s: %d indexed, %d failed", job.Domain, crawl, ing.Indexed, ing.Failed), nil
 }
 
 // runCDXVerifyJob runs probe + CDX listing only. If the listing returns 0
 // records the domain is marked not-in-crawl; otherwise the count is stored on
 // the probe cache row. No WARC segments are downloaded.
-func (c *worker) runCDXVerifyJob(ctx context.Context, job *jobstore.Job, lg pipeline.Logger) error {
+func (c *worker) runCDXVerifyJob(ctx context.Context, job *jobstore.Job, lg pipeline.Logger) (string, error) {
 	crawl, err := c.resolveCrawl(ctx, job, lg)
 	if err != nil {
-		return err
+		return "", err
 	}
 
-	if err := c.probeAndCache(ctx, job, lg, crawl, job.Domain); err != nil {
+	probeRes, err := c.probeAndCache(ctx, job, lg, crawl, job.Domain)
+	if err != nil {
 		if strings.Contains(err.Error(), "is not present in") {
 			lg.Log(pipeline.LevelInfo, pipeline.StageZeroPages, err.Error())
 			c.setStage(ctx, job.ID, pipeline.StageZeroPages)
-			return nil
+			return fmt.Sprintf("%s not in %s", job.Domain, crawl), nil
 		}
-		return err
+		return "", err
 	}
 
 	c.setStage(ctx, job.ID, pipeline.StageCDXList)
 	if err := c.checkCancel(ctx, job.ID); err != nil {
-		return err
+		return "", err
 	}
 
 	records, err := pipeline.ListCDX(ctx, c.cfg, lg, crawl, job.Domain, c.progressWriter(ctx, job.ID))
 	if err != nil {
-		return fmt.Errorf("listing the index for %s: %w", job.Domain, err)
+		return "", fmt.Errorf("listing the index for %s: %w", job.Domain, err)
 	}
 	n := int64(records)
 	_ = c.store.UpdateCounters(ctx, job.ID, jobstore.Counters{CDXRecords: &n})
@@ -430,40 +458,40 @@ func (c *worker) runCDXVerifyJob(ctx context.Context, job *jobstore.Job, lg pipe
 		if err := c.store.MarkProbeCacheNotInCrawl(ctx, crawl, job.Domain); err != nil {
 			lg.Log(pipeline.LevelWarn, pipeline.StageZeroPages, "could not update probe cache in_crawl: "+err.Error())
 		}
-		return nil
+		return fmt.Sprintf("%s in %s: 0 records", job.Domain, crawl), nil
 	}
 
 	if err := c.store.UpdateProbeCacheCDXRecords(ctx, crawl, job.Domain, n); err != nil {
 		lg.Log(pipeline.LevelWarn, pipeline.StageCDXList, "could not update probe cache cdx_records: "+err.Error())
 	}
-	return nil
+	return fmt.Sprintf("%s in %s: %d block(s), %d record(s)", job.Domain, crawl, probeRes.Blocks, records), nil
 }
 
 // runImportURLJob collects a single exact URL: CDX lookup, one segment
 // download, one document ingested. job.Domain is the normalised host (used for
 // the WARC directory layout and topic resolution); job.URL is the exact page.
-func (c *worker) runImportURLJob(ctx context.Context, job *jobstore.Job, lg pipeline.Logger) error {
+func (c *worker) runImportURLJob(ctx context.Context, job *jobstore.Job, lg pipeline.Logger) (string, error) {
 	crawl, err := c.resolveCrawl(ctx, job, lg)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if strings.TrimSpace(job.URL) == "" {
-		return errors.New("no URL supplied for import_url")
+		return "", errors.New("no URL supplied for import_url")
 	}
 
-	if err := c.probeAndCache(ctx, job, lg, crawl, job.Domain); err != nil {
-		return err
+	if _, err := c.probeAndCache(ctx, job, lg, crawl, job.Domain); err != nil {
+		return "", err
 	}
 
 	// ---- CDX lookup -------------------------------------------------------
 	c.setStage(ctx, job.ID, pipeline.StageCDXList)
 	if err := c.checkCancel(ctx, job.ID); err != nil {
-		return err
+		return "", err
 	}
 
 	seg, err := pipeline.ListCDXForURL(ctx, c.cfg, lg, crawl, job.URL)
 	if err != nil {
-		return fmt.Errorf("looking up %s: %w", job.URL, err)
+		return "", fmt.Errorf("looking up %s: %w", job.URL, err)
 	}
 	n := int64(1)
 	_ = c.store.UpdateCounters(ctx, job.ID, jobstore.Counters{CDXRecords: &n})
@@ -472,12 +500,12 @@ func (c *worker) runImportURLJob(ctx context.Context, job *jobstore.Job, lg pipe
 	// ---- Download ----------------------------------------------------------
 	c.setStage(ctx, job.ID, pipeline.StageDownload)
 	if err := c.checkCancel(ctx, job.ID); err != nil {
-		return err
+		return "", err
 	}
 
 	path, err := pipeline.DownloadOneSegment(ctx, c.cfg, lg, crawl, job.Domain, seg)
 	if err != nil {
-		return fmt.Errorf("downloading %s: %w", job.URL, err)
+		return "", fmt.Errorf("downloading %s: %w", job.URL, err)
 	}
 	one := 1
 	_ = c.store.UpdateCounters(ctx, job.ID, jobstore.Counters{SegmentsTotal: &one, SegmentsDone: &one})
@@ -486,7 +514,7 @@ func (c *worker) runImportURLJob(ctx context.Context, job *jobstore.Job, lg pipe
 	// ---- Ingest --------------------------------------------------------------
 	c.setStage(ctx, job.ID, pipeline.StageIngest)
 	if err := c.checkCancel(ctx, job.ID); err != nil {
-		return err
+		return "", err
 	}
 
 	opts := pipeline.IngestOptions{Topic: job.Topic, Subcollection: crawl}
@@ -505,17 +533,17 @@ func (c *worker) runImportURLJob(ctx context.Context, job *jobstore.Job, lg pipe
 	c.noteDBWrite()
 
 	if ingestErr != nil {
-		return fmt.Errorf("indexing %s: %w", job.URL, ingestErr)
+		return "", fmt.Errorf("indexing %s: %w", job.URL, ingestErr)
 	}
-	return nil
+	return fmt.Sprintf("%s indexed", job.URL), nil
 }
 
 // runRetopicJob rewrites the topic on documents already in the index.
-func (c *worker) runRetopicJob(ctx context.Context, job *jobstore.Job, lg pipeline.Logger) error {
+func (c *worker) runRetopicJob(ctx context.Context, job *jobstore.Job, lg pipeline.Logger) (string, error) {
 	c.setStage(ctx, job.ID, pipeline.StageRetopic)
 
 	if strings.TrimSpace(job.Topic) == "" {
-		return errors.New("no topic supplied for the rewrite")
+		return "", errors.New("no topic supplied for the rewrite")
 	}
 
 	res, err := pipeline.Retopic(ctx, c.cfg, lg, pipeline.RetopicOptions{
@@ -531,7 +559,10 @@ func (c *worker) runRetopicJob(ctx context.Context, job *jobstore.Job, lg pipeli
 	_ = c.store.UpdateCounters(ctx, job.ID, jobstore.Counters{DocsIndexed: &rewritten})
 	c.noteDBWrite()
 
-	return err
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%s: %d rewritten to %q", job.Domain, res.Rewritten, job.Topic), nil
 }
 
 // ---------------------------------------------------------------------------

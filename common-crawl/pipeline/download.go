@@ -10,12 +10,15 @@ package pipeline
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -25,7 +28,108 @@ const (
 	downloadTimeout    = 60 * time.Second
 	downloadMaxRetries = 3
 	downloadRetryDelay = 5 * time.Second
+
+	// Abort if this many consecutive segments return any HTTP error (4xx or 5xx).
+	// Continuing past this point just hammers their server pointlessly.
+	maxConsecutiveHTTPErrors = 10
+
+	// Persistent cooldown cache to avoid re-requesting the same failing segment
+	// across restarts/reruns.
+	downloadFailureStateFile = ".download_failures.json"
 )
+
+// segmentHTTPError carries the HTTP status code from a failed fetch so the
+// caller can check the code without string matching.
+type segmentHTTPError struct {
+	code int
+	url  string
+}
+
+func (e *segmentHTTPError) Error() string {
+	return fmt.Sprintf("unexpected HTTP status %d for %s", e.code, e.url)
+}
+
+type segmentFailureState struct {
+	Code      int       `json:"code"`
+	Count     int       `json:"count"`
+	NextAfter time.Time `json:"next_after"`
+	LastAt    time.Time `json:"last_at"`
+}
+
+func failureKey(seg Segment) string {
+	// Key by the actual byte-range segment identity, not URL, so the cache
+	// remains stable even if base URL formatting changes.
+	return fmt.Sprintf("%s|%d|%d", strings.TrimLeft(seg.Filename, "/"), seg.Offset, seg.Length)
+}
+
+func loadFailureState(dir string) (map[string]segmentFailureState, error) {
+	path := filepath.Join(dir, downloadFailureStateFile)
+	b, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return map[string]segmentFailureState{}, nil
+		}
+		return nil, err
+	}
+	var m map[string]segmentFailureState
+	if err := json.Unmarshal(b, &m); err != nil {
+		// If corrupted, start fresh rather than wedging downloads forever.
+		return map[string]segmentFailureState{}, nil
+	}
+	if m == nil {
+		m = map[string]segmentFailureState{}
+	}
+	return m, nil
+}
+
+func saveFailureState(dir string, m map[string]segmentFailureState) error {
+	path := filepath.Join(dir, downloadFailureStateFile)
+	tmp := path + ".tmp"
+
+	b, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(tmp, b, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+func computeCooldown(code int, count int) time.Duration {
+	// Exponential backoff with caps. The goal is to stop rapid re-hits (especially
+	// 403/429), without permanently black-holing a segment.
+	if count < 1 {
+		count = 1
+	}
+	var base, capd time.Duration
+	switch {
+	case code == http.StatusTooManyRequests || code == http.StatusForbidden:
+		base = 30 * time.Minute
+		capd = 24 * time.Hour
+	case code >= 400 && code < 500:
+		base = 1 * time.Hour
+		capd = 24 * time.Hour
+	case code >= 500 && code < 600:
+		base = 1 * time.Minute
+		capd = 30 * time.Minute
+	default:
+		base = 5 * time.Minute
+		capd = 30 * time.Minute
+	}
+
+	d := base
+	for i := 1; i < count; i++ {
+		d *= 2
+		if d >= capd {
+			return capd
+		}
+	}
+	if d > capd {
+		return capd
+	}
+	return d
+}
 
 // DownloadResult summarises a download stage run.
 type DownloadResult struct {
@@ -65,6 +169,11 @@ func DownloadSegments(ctx context.Context, cfg Config, lg Logger, crawl, target 
 		return res, fmt.Errorf("creating %s: %w", outDir, err)
 	}
 
+	failState, err := loadFailureState(outDir)
+	if err != nil {
+		return res, fmt.Errorf("loading failure cache: %w", err)
+	}
+
 	total := len(segments)
 	if maxNew > 0 && maxNew < total {
 		logf(lg, LevelInfo, StageDownload,
@@ -73,63 +182,194 @@ func DownloadSegments(ctx context.Context, cfg Config, lg Logger, crawl, target 
 		logf(lg, LevelInfo, StageDownload, "%s segment(s) to fetch into %s", commaInt(total), outDir)
 	}
 
+	concurrency := cfg.DownloadConcurrency
+	if concurrency <= 1 {
+		concurrency = 1
+	}
+
 	client := &http.Client{Timeout: downloadTimeout}
 
 	jobStart := time.Now()
-	var windowBytes int64
-	windowStart := jobStart
 
-	for i, seg := range segments {
-		if err := checkCancelled(ctx); err != nil {
-			return res, err
-		}
-		if maxNew > 0 && res.Downloaded >= maxNew {
-			logf(lg, LevelInfo, StageDownload, "reached the %d segment cap for this run", maxNew)
-			break
-		}
-		res.Requested++
-
+	// Cap segments to maxNew before dispatching so workers don't race past the limit.
+	toFetch := segments
+	skippedUpFront := 0
+	var preSkipFailDirty bool
+	for i := 0; i < len(toFetch); {
+		seg := toFetch[i]
 		outPath, err := segmentOutputPath(outDir, seg)
 		if err != nil {
+			// Can't derive path — treat as failed immediately.
+			toFetch = append(toFetch[:i], toFetch[i+1:]...)
 			res.Failed++
-			logf(lg, LevelWarn, StageDownload, "segment %d: %v", i+1, err)
+			logf(lg, LevelWarn, StageDownload, "segment %d path error: %v", i+1, err)
 			continue
 		}
-
 		if isCompleteSegment(outPath, seg.Length) {
+			k := failureKey(seg)
+			if _, ok := failState[k]; ok {
+				delete(failState, k)
+				preSkipFailDirty = true
+			}
+			skippedUpFront++
 			res.Skipped++
+			toFetch = append(toFetch[:i], toFetch[i+1:]...)
 			report(onProgress, StageDownload, res.Downloaded+res.Skipped, total)
 			continue
 		}
+		i++
+	}
+	if preSkipFailDirty {
+		_ = saveFailureState(outDir, failState)
+	}
 
-		segStart := time.Now()
-		if err := downloadSegment(ctx, client, cfg, seg, outPath); err != nil {
-			if ctx.Err() != nil {
-				return res, ctx.Err()
+	if maxNew > 0 && len(toFetch) > maxNew {
+		logf(lg, LevelInfo, StageDownload, "%d segment(s) already present; capping remaining at %d new", skippedUpFront, maxNew)
+		toFetch = toFetch[:maxNew]
+	}
+	res.Requested = len(toFetch) + skippedUpFront
+
+	if len(toFetch) == 0 {
+		logf(lg, LevelInfo, StageDownload, "all %d segment(s) already present", skippedUpFront)
+		res.Elapsed = time.Since(jobStart)
+		return res, nil
+	}
+
+	if concurrency > 1 {
+		logf(lg, LevelInfo, StageDownload, "downloading %d segment(s) with concurrency %d", len(toFetch), concurrency)
+	}
+
+	// Parallel worker pool.
+	type segResult struct {
+		seg      Segment
+		elapsed  time.Duration
+		bytes    int64
+		skipped  bool
+		err      error
+		httpCode int // non-zero on HTTP error
+	}
+
+	jobs := make(chan Segment, len(toFetch))
+	results := make(chan segResult, len(toFetch))
+
+	var wg sync.WaitGroup
+	for w := 0; w < concurrency; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for seg := range jobs {
+				if ctx.Err() != nil {
+					results <- segResult{seg: seg, err: ctx.Err()}
+					continue
+				}
+				outPath, _ := segmentOutputPath(outDir, seg)
+				start := time.Now()
+				_, err := downloadSegment(ctx, client, cfg, seg, outPath)
+				elapsed := time.Since(start)
+				sr := segResult{seg: seg, elapsed: elapsed, bytes: seg.Length}
+				if err != nil {
+					sr.err = err
+					var herr *segmentHTTPError
+					if errors.As(err, &herr) {
+						sr.httpCode = herr.code
+					}
+				}
+				results <- sr
 			}
-			res.Failed++
-			logf(lg, LevelWarn, StageDownload, "%v", err)
-			continue
-		}
+		}()
+	}
 
-		segElapsed := time.Since(segStart)
-		res.Downloaded++
-		res.TotalBytes += seg.Length
-		windowBytes += seg.Length
-		report(onProgress, StageDownload, res.Downloaded+res.Skipped, total)
+	for _, seg := range toFetch {
+		jobs <- seg
+	}
+	close(jobs)
 
-		if res.Downloaded%25 == 0 {
-			windowElapsed := time.Since(windowStart)
-			var mbps float64
-			if windowElapsed.Seconds() > 0 {
-				mbps = float64(windowBytes) / windowElapsed.Seconds() / 1e6
+	// Collect results in the main goroutine (all failState/logging stays single-threaded).
+	windowBytes := int64(0)
+	windowStart := jobStart
+	consecutiveHTTPErr := 0
+	failStateDirty := false
+	abortErr := error(nil)
+
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+
+	collected := 0
+	for collected < len(toFetch) {
+		select {
+		case sr := <-results:
+			collected++
+			k := failureKey(sr.seg)
+
+			if sr.err != nil {
+				if ctx.Err() != nil {
+					abortErr = ctx.Err()
+					// drain remaining results
+					for collected < len(toFetch) {
+						<-results
+						collected++
+					}
+					break
+				}
+				res.Failed++
+				logf(lg, LevelWarn, StageDownload, "%v", sr.err)
+				if sr.httpCode != 0 {
+					consecutiveHTTPErr++
+					prev := failState[k]
+					prev.Code = sr.httpCode
+					prev.Count++
+					prev.LastAt = time.Now()
+					prev.NextAfter = prev.LastAt.Add(computeCooldown(sr.httpCode, prev.Count))
+					failState[k] = prev
+					failStateDirty = true
+					if consecutiveHTTPErr >= maxConsecutiveHTTPErrors {
+						_ = saveFailureState(outDir, failState)
+						abortErr = fmt.Errorf("aborting after %d consecutive HTTP %d errors", maxConsecutiveHTTPErrors, sr.httpCode)
+						for collected < len(toFetch) {
+							<-results
+							collected++
+						}
+						break
+					}
+				} else {
+					consecutiveHTTPErr = 0
+				}
+			} else {
+				consecutiveHTTPErr = 0
+				res.Downloaded++
+				res.TotalBytes += sr.bytes
+				windowBytes += sr.bytes
+				if _, ok := failState[k]; ok {
+					delete(failState, k)
+					failStateDirty = true
+				}
+				report(onProgress, StageDownload, res.Downloaded+res.Skipped, total)
+				if res.Downloaded%25 == 0 {
+					windowElapsed := time.Since(windowStart)
+					var mbps float64
+					if windowElapsed.Seconds() > 0 {
+						mbps = float64(windowBytes) / windowElapsed.Seconds() / 1e6
+					}
+					logf(lg, LevelInfo, StageDownload, "%s downloaded, %s present — last segment %.1f MB in %s (%.2f MB/s avg over last 25)",
+						commaInt(res.Downloaded), commaInt(res.Skipped),
+						float64(sr.seg.Length)/1e6, FormatDuration(sr.elapsed), mbps)
+					windowBytes = 0
+					windowStart = time.Now()
+				}
 			}
-			logf(lg, LevelInfo, StageDownload, "%s downloaded, %s present — last segment %.1f MB in %s (%.2f MB/s avg over last 25)",
-				commaInt(res.Downloaded), commaInt(res.Skipped),
-				float64(seg.Length)/1e6, FormatDuration(segElapsed), mbps)
-			windowBytes = 0
-			windowStart = time.Now()
 		}
+	}
+	<-done
+
+	if failStateDirty {
+		if err := saveFailureState(outDir, failState); err != nil {
+			logf(lg, LevelWarn, StageDownload, "failed to save failure cache: %v", err)
+		}
+	}
+
+	if abortErr != nil {
+		res.Elapsed = time.Since(jobStart)
+		return res, abortErr
 	}
 
 	res.Elapsed = time.Since(jobStart)
@@ -167,7 +407,7 @@ func isCompleteSegment(path string, expected int64) bool {
 	return info.Size() == expected
 }
 
-func downloadSegment(ctx context.Context, client *http.Client, cfg Config, seg Segment, outPath string) error {
+func downloadSegment(ctx context.Context, client *http.Client, cfg Config, seg Segment, outPath string) (int, error) {
 	// Present but the wrong size means a previous run was interrupted — start
 	// that one over rather than trusting it.
 	if _, err := os.Stat(outPath); err == nil {
@@ -182,24 +422,27 @@ func downloadSegment(ctx context.Context, client *http.Client, cfg Config, seg S
 	}
 
 	var lastErr error
+	attemptsMade := 0
 	for attempt := 0; attempt < downloadMaxRetries; attempt++ {
 		if attempt > 0 {
 			if err := sleepCtx(ctx, downloadRetryDelay); err != nil {
-				return err
+				return attemptsMade, err
 			}
 		}
 
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 		if err != nil {
-			return err
+			return attemptsMade, err
 		}
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", seg.Offset, byteEnd))
 		req.Header.Set("User-Agent", ua)
 
+		attemptsMade++
+
 		resp, err := client.Do(req)
 		if err != nil {
 			if ctx.Err() != nil {
-				return ctx.Err()
+				return attemptsMade, ctx.Err()
 			}
 			lastErr = err
 			continue
@@ -207,9 +450,9 @@ func downloadSegment(ctx context.Context, client *http.Client, cfg Config, seg S
 
 		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 			resp.Body.Close()
-			// A 4xx here is a bad range or a missing WARC — retrying cannot fix it.
-			lastErr = fmt.Errorf("unexpected HTTP status %d for %s", resp.StatusCode, url)
+			lastErr = &segmentHTTPError{code: resp.StatusCode, url: url}
 			if resp.StatusCode >= 400 && resp.StatusCode < 500 {
+				// 4xx is permanent — retrying cannot fix it.
 				break
 			}
 			continue
@@ -244,11 +487,11 @@ func downloadSegment(ctx context.Context, client *http.Client, cfg Config, seg S
 		}
 
 		if err := os.Rename(tmpPath, outPath); err != nil {
-			return err
+			return attemptsMade, err
 		}
-		return nil
+		return attemptsMade, nil
 	}
 
-	return fmt.Errorf("segment %s [%d-%d] failed after %d attempt(s): %v",
-		seg.Filename, seg.Offset, byteEnd, downloadMaxRetries, lastErr)
+	return attemptsMade, fmt.Errorf("segment %s [%d-%d] failed after %d attempt(s): %v",
+		seg.Filename, seg.Offset, byteEnd, attemptsMade, lastErr)
 }

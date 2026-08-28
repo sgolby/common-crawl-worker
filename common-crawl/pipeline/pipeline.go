@@ -101,6 +101,11 @@ type Config struct {
 	// the caller falls back to that same default — see nutchScriptsDir() in
 	// cmd/common-crawl-worker/nutchrunner.go.
 	NutchScriptsDir string
+
+	// DownloadConcurrency is how many WARC segment HTTP Range requests run in
+	// parallel inside DownloadSegments. 0 or 1 means serial (original behaviour).
+	// Set via COMMON_CRAWL_DOWNLOAD_CONCURRENCY; recommended 8-16.
+	DownloadConcurrency int
 }
 
 // DefaultConfig returns the values the CLI tools use, with URLDumpBaseDir

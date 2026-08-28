@@ -130,9 +130,11 @@ func (s *Store) LoadWorkerConfig(ctx context.Context, workerID string) (*WorkerC
 		APISecret: apiSecret.String,
 		Enabled:   enabled,
 	}
-	if caps.String != "" && caps.String != "*" {
+	if caps.String != "*" {
+		// Non-nil slice (even empty) means restricted. nil means unrestricted.
+		cfg.Capabilities = []string{}
 		for _, t := range strings.Split(caps.String, ",") {
-			if t = strings.TrimSpace(t); t != "" {
+			if t = strings.TrimSpace(t); t != "" && t != "none" {
 				cfg.Capabilities = append(cfg.Capabilities, t)
 			}
 		}
@@ -171,26 +173,32 @@ func (s *Store) ClaimNext(ctx context.Context, workerID string, acceptedTypes []
 	// multi-hour download in this loop.
 	var q string
 	var qArgs []any
+	// The COALESCE guard allows workers with no config row (enabled IS NULL)
+	// to claim freely; only an explicit enabled=0 blocks them.
 	if acceptedTypes == nil {
 		q = `/* worker-poll */
 		SELECT id, job_type, stage, domain, url, crawl_id, topic, max_segments, priority, requested_by
 		  FROM common_crawl_job
 		 WHERE state = 'queued' AND job_type != 'probe'
+		   AND COALESCE((SELECT enabled FROM common_crawl_worker_config WHERE worker_id = ?), 1) != 0
 		 ORDER BY priority DESC, id
 		 LIMIT 1
 		 FOR UPDATE SKIP LOCKED`
+		qArgs = append(qArgs, workerID)
 	} else {
 		ph := strings.Repeat("?,", len(acceptedTypes))
 		q = `/* worker-poll */
 		SELECT id, job_type, stage, domain, url, crawl_id, topic, max_segments, priority, requested_by
 		  FROM common_crawl_job
 		 WHERE state = 'queued' AND job_type IN (` + ph[:len(ph)-1] + `)
+		   AND COALESCE((SELECT enabled FROM common_crawl_worker_config WHERE worker_id = ?), 1) != 0
 		 ORDER BY priority DESC, id
 		 LIMIT 1
 		 FOR UPDATE SKIP LOCKED`
 		for _, t := range acceptedTypes {
 			qArgs = append(qArgs, t)
 		}
+		qArgs = append(qArgs, workerID)
 	}
 
 	err = tx.QueryRowContext(ctx, q, qArgs...).
@@ -246,9 +254,10 @@ func (s *Store) ClaimNextOfType(ctx context.Context, workerID, jobType string) (
 		SELECT id, job_type, stage, domain, url, crawl_id, topic, max_segments, priority, requested_by
 		  FROM common_crawl_job
 		 WHERE state = 'queued' AND job_type = ?
+		   AND COALESCE((SELECT enabled FROM common_crawl_worker_config WHERE worker_id = ?), 1) != 0
 		 ORDER BY priority DESC, id
 		 LIMIT 1
-		 FOR UPDATE SKIP LOCKED`, jobType).
+		 FOR UPDATE SKIP LOCKED`, jobType, workerID).
 		Scan(&j.ID, &j.JobType, &stage, &j.Domain, &jobURL, &crawlID, &topic, &maxSegments, &j.Priority, &requestedBy)
 
 	if err == sql.ErrNoRows {

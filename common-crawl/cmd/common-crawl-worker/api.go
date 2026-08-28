@@ -169,6 +169,7 @@ func (c *worker) handlePoll(w http.ResponseWriter, r *http.Request) {
 	c.kick()
 	c.kickNutch()
 	c.kickProbe()
+	c.kickScreenshot()
 	writeJSON(w, map[string]any{"ok": true, "woken": true})
 }
 

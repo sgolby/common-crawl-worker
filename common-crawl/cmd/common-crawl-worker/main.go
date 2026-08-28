@@ -1,4 +1,9 @@
-// main.go — common-crawl-worker.
+// main.go — common-crawl-worker  (SHOULD HAVE BEEN NAMED crawl-worker — rename is pending).
+//
+// ============================================================================
+// THIS BINARY HANDLES: Common Crawl WARC jobs + Nutch live crawls
+//                      + screenshot / headless HTML-collect jobs.
+// ============================================================================
 //
 // A long-running worker that executes Common Crawl import jobs queued by the
 // Admin interface. It runs as `crawler` under systemd, separately from the web
@@ -75,12 +80,13 @@ const (
 
 // worker holds everything the runner and the API both need.
 //
-// This process runs TWO independent claim loops — common_crawl_job (Common
-// Crawl WARC ingestion, the fields below) and nutch_crawl_job (live Nutch
-// crawls, the nutch* fields further down) — because a multi-hour Nutch crawl
-// must never block WARC ingestion, or vice versa. They can genuinely both be
-// running at once, which is why each has its own current-job/current-stage/
-// cancel tracking rather than sharing the fields below.
+// This process runs THREE independent claim loops:
+//   - common_crawl_job  (Common Crawl WARC ingestion / retopic / probe)
+//   - nutch_crawl_job   (live Nutch crawls — screenshotrunner.go)
+//   - tool_screenshot_queue (screenshot / HTML-collect — screenshotrunner.go)
+//
+// Each loop is independent so a multi-hour Nutch crawl never blocks WARC
+// ingestion, and neither blocks screenshot collection.
 type worker struct {
 	store      *jobstore.Store
 	nutchStore *nutchjobstore.Store
@@ -107,6 +113,9 @@ type worker struct {
 
 	// probeWake kicks the dedicated probe claim loop independently of the main loop.
 	probeWake chan struct{}
+
+	// screenshotWake kicks the tool_screenshot_queue claim loop.
+	screenshotWake chan struct{}
 
 	// mu guards the fields below, which the API reads while the runner writes.
 	mu           sync.Mutex
@@ -185,10 +194,11 @@ func main() {
 	apiSrv := c.startAPI()
 
 	var wg sync.WaitGroup
-	wg.Add(4)
+	wg.Add(5)
 	go func() { defer wg.Done(); c.runClaimLoop(ctx) }()
 	go func() { defer wg.Done(); c.runNutchClaimLoop(ctx) }()
 	go func() { defer wg.Done(); c.runProbeClaimLoop(ctx) }()
+	go func() { defer wg.Done(); c.runScreenshotClaimLoop(ctx) }()
 	go func() { defer wg.Done(); c.runHeartbeat(ctx) }()
 
 	<-ctx.Done()
@@ -255,6 +265,7 @@ func newWorker(logger *log.Logger) (*worker, error) {
 		wake:              make(chan struct{}, 1),
 		nutchWake:         make(chan struct{}, 1),
 		probeWake:         make(chan struct{}, 1),
+		screenshotWake:    make(chan struct{}, 1),
 		state:             jobstore.WorkerStarting,
 		startedAt:         time.Now(),
 		enabled:           true,
@@ -333,6 +344,7 @@ func pipelineConfigFromEnv() (pipeline.Config, error) {
 	if cfg.URLDumpBaseDir == "" {
 		return cfg, fmt.Errorf("no CDX listing root: set COMMON_CRAWL_URL_DUMP_DIR")
 	}
+	cfg.DownloadConcurrency = envInt("COMMON_CRAWL_DOWNLOAD_CONCURRENCY", 8)
 	return cfg, nil
 }
 
@@ -374,7 +386,7 @@ func (c *worker) importAcceptedTypes() []string {
 		capSet[t] = true
 	}
 	var out []string
-	for _, t := range []string{jobstore.TypeImport, jobstore.TypeImportURL, jobstore.TypeRetopic, jobstore.TypeCDXVerify} {
+	for _, t := range []string{jobstore.TypeImport, jobstore.TypeImportURL, jobstore.TypeRetopic} {
 		if capSet[t] {
 			out = append(out, t)
 		}
@@ -392,6 +404,38 @@ func (c *worker) canRunProbe() bool {
 	}
 	for _, t := range caps {
 		if t == jobstore.TypeProbe {
+			return true
+		}
+	}
+	return false
+}
+
+// canRunNutch reports whether this worker should claim nutch_crawl_job jobs.
+func (c *worker) canRunNutch() bool {
+	c.configMu.RLock()
+	caps := c.capabilities
+	c.configMu.RUnlock()
+	if caps == nil {
+		return true
+	}
+	for _, t := range caps {
+		if t == "nutch" {
+			return true
+		}
+	}
+	return false
+}
+
+// canRunScreenshot reports whether this worker should process screenshot queue jobs.
+func (c *worker) canRunScreenshot() bool {
+	c.configMu.RLock()
+	caps := c.capabilities
+	c.configMu.RUnlock()
+	if caps == nil {
+		return true
+	}
+	for _, t := range caps {
+		if t == "screenshot" {
 			return true
 		}
 	}
