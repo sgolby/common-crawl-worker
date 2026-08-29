@@ -29,9 +29,11 @@ const (
 	downloadMaxRetries = 3
 	downloadRetryDelay = 5 * time.Second
 
-	// Abort if this many consecutive segments return any HTTP error (4xx or 5xx).
-	// Continuing past this point just hammers their server pointlessly.
-	maxConsecutiveHTTPErrors = 10
+	// Abort the download stage once this many segments have come back with any
+	// HTTP error (4xx or 5xx). This is a total for the run, not a consecutive
+	// streak: an occasional success in the middle of a 403 storm must not reset
+	// it, or the breaker never trips and we keep hammering their server.
+	maxHTTPErrors = 10
 
 	// Persistent cooldown cache to avoid re-requesting the same failing segment
 	// across restarts/reruns.
@@ -174,6 +176,9 @@ func DownloadSegments(ctx context.Context, cfg Config, lg Logger, crawl, target 
 		return res, fmt.Errorf("loading failure cache: %w", err)
 	}
 
+	now := time.Now()
+	cooldownSkipped := 0
+
 	total := len(segments)
 	if maxNew > 0 && maxNew < total {
 		logf(lg, LevelInfo, StageDownload,
@@ -217,10 +222,22 @@ func DownloadSegments(ctx context.Context, cfg Config, lg Logger, crawl, target 
 			report(onProgress, StageDownload, res.Downloaded+res.Skipped, total)
 			continue
 		}
+		// Still inside its cooldown from an earlier run — do not ask for it again.
+		// Without this check the persisted failure cache is write-only and every
+		// restart re-hits exactly the same failing ranges.
+		if st, ok := failState[failureKey(seg)]; ok && now.Before(st.NextAfter) {
+			cooldownSkipped++
+			toFetch = append(toFetch[:i], toFetch[i+1:]...)
+			continue
+		}
 		i++
 	}
 	if preSkipFailDirty {
 		_ = saveFailureState(outDir, failState)
+	}
+	if cooldownSkipped > 0 {
+		logf(lg, LevelInfo, StageDownload,
+			"%d segment(s) skipped - still in cooldown after an earlier HTTP failure", cooldownSkipped)
 	}
 
 	if maxNew > 0 && len(toFetch) > maxNew {
@@ -245,6 +262,7 @@ func DownloadSegments(ctx context.Context, cfg Config, lg Logger, crawl, target 
 		elapsed  time.Duration
 		bytes    int64
 		skipped  bool
+		halted   bool // never attempted: the breaker had already tripped
 		err      error
 		httpCode int // non-zero on HTTP error
 	}
@@ -252,12 +270,26 @@ func DownloadSegments(ctx context.Context, cfg Config, lg Logger, crawl, target 
 	jobs := make(chan Segment, len(toFetch))
 	results := make(chan segResult, len(toFetch))
 
+	// Closed by the collector when the breaker trips. Workers check it before
+	// every request, so tripping the breaker actually stops the traffic instead
+	// of merely stopping the counting - the queue is filled up front, so without
+	// this the pool still works through every remaining segment.
+	stop := make(chan struct{})
+	var stopOnce sync.Once
+	halt := func() { stopOnce.Do(func() { close(stop) }) }
+
 	var wg sync.WaitGroup
 	for w := 0; w < concurrency; w++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for seg := range jobs {
+				select {
+				case <-stop:
+					results <- segResult{seg: seg, halted: true}
+					continue
+				default:
+				}
 				if ctx.Err() != nil {
 					results <- segResult{seg: seg, err: ctx.Err()}
 					continue
@@ -287,7 +319,7 @@ func DownloadSegments(ctx context.Context, cfg Config, lg Logger, crawl, target 
 	// Collect results in the main goroutine (all failState/logging stays single-threaded).
 	windowBytes := int64(0)
 	windowStart := jobStart
-	consecutiveHTTPErr := 0
+	httpErrCount := 0
 	failStateDirty := false
 	abortErr := error(nil)
 
@@ -301,8 +333,13 @@ func DownloadSegments(ctx context.Context, cfg Config, lg Logger, crawl, target 
 			collected++
 			k := failureKey(sr.seg)
 
+			if sr.halted {
+				continue
+			}
+
 			if sr.err != nil {
 				if ctx.Err() != nil {
+					halt()
 					abortErr = ctx.Err()
 					// drain remaining results
 					for collected < len(toFetch) {
@@ -314,7 +351,7 @@ func DownloadSegments(ctx context.Context, cfg Config, lg Logger, crawl, target 
 				res.Failed++
 				logf(lg, LevelWarn, StageDownload, "%v", sr.err)
 				if sr.httpCode != 0 {
-					consecutiveHTTPErr++
+					httpErrCount++
 					prev := failState[k]
 					prev.Code = sr.httpCode
 					prev.Count++
@@ -322,20 +359,20 @@ func DownloadSegments(ctx context.Context, cfg Config, lg Logger, crawl, target 
 					prev.NextAfter = prev.LastAt.Add(computeCooldown(sr.httpCode, prev.Count))
 					failState[k] = prev
 					failStateDirty = true
-					if consecutiveHTTPErr >= maxConsecutiveHTTPErrors {
+					if httpErrCount >= maxHTTPErrors {
+						halt()
 						_ = saveFailureState(outDir, failState)
-						abortErr = fmt.Errorf("aborting after %d consecutive HTTP %d errors", maxConsecutiveHTTPErrors, sr.httpCode)
+						abortErr = fmt.Errorf("aborting after %d HTTP errors (last was %d) - backing off %s",
+							httpErrCount, sr.httpCode, commonCrawlBaseURL)
+						logf(lg, LevelError, StageDownload, "%v", abortErr)
 						for collected < len(toFetch) {
 							<-results
 							collected++
 						}
 						break
 					}
-				} else {
-					consecutiveHTTPErr = 0
 				}
 			} else {
-				consecutiveHTTPErr = 0
 				res.Downloaded++
 				res.TotalBytes += sr.bytes
 				windowBytes += sr.bytes
@@ -492,6 +529,8 @@ func downloadSegment(ctx context.Context, client *http.Client, cfg Config, seg S
 		return attemptsMade, nil
 	}
 
-	return attemptsMade, fmt.Errorf("segment %s [%d-%d] failed after %d attempt(s): %v",
+	// %w, not %v: the collector uses errors.As to pull the HTTP status back out
+	// of this error. Flattening it to a string blinds the circuit breaker.
+	return attemptsMade, fmt.Errorf("segment %s [%d-%d] failed after %d attempt(s): %w",
 		seg.Filename, seg.Offset, byteEnd, attemptsMade, lastErr)
 }
