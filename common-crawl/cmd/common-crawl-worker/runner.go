@@ -23,7 +23,11 @@ import (
 const progressWriteInterval = 3 * time.Second
 
 // runJob executes a claimed job to completion, failure, or cancellation.
-func (c *worker) runJob(ctx context.Context, job *jobstore.Job) {
+// The returned error is nil for a clean finish or a cancellation; for a
+// failure it is the underlying stage error, so the caller can tell a
+// Common-Crawl rate-limit (pipeline.ErrRateLimited) apart from any other
+// failure and back off before claiming the next job.
+func (c *worker) runJob(ctx context.Context, job *jobstore.Job) error {
 	jobCtx, cancel := context.WithCancel(ctx)
 
 	c.mu.Lock()
@@ -74,7 +78,7 @@ func (c *worker) runJob(ctx context.Context, job *jobstore.Job) {
 			c.logger.Printf("job %d: could not mark cancelled: %v", job.ID, err)
 		}
 		c.logger.Printf("job %d: cancelled", job.ID)
-		return
+		return nil
 	}
 
 	if err != nil {
@@ -83,7 +87,7 @@ func (c *worker) runJob(ctx context.Context, job *jobstore.Job) {
 			c.logger.Printf("job %d: could not mark failed: %v", job.ID, ferr)
 		}
 		c.logger.Printf("job %d: failed: %v", job.ID, err)
-		return
+		return err
 	}
 
 	finishedMsg := "finished on " + c.workerID
@@ -95,6 +99,7 @@ func (c *worker) runJob(ctx context.Context, job *jobstore.Job) {
 		c.logger.Printf("job %d: could not mark done: %v", job.ID, err)
 	}
 	c.logger.Printf("job %d: done", job.ID)
+	return nil
 }
 
 // ---------------------------------------------------------------------------

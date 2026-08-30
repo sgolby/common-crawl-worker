@@ -18,10 +18,19 @@ package pipeline
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"time"
 )
+
+// ErrRateLimited marks an error as caused by Common Crawl's CDN blocking or
+// throttling us (403/429/5xx), rather than a bad request or an absent
+// domain. Wrap it with fmt.Errorf("...: %w", ErrRateLimited) at the point a
+// stage gives up specifically for that reason, so the worker can tell
+// "genuinely nothing there" apart from "we got banned" and back off between
+// jobs instead of hammering the CDN with the next one straight away.
+var ErrRateLimited = errors.New("rate limited by Common Crawl")
 
 // Stage names. These match the ENUM values in common_crawl_job.stage and
 // common_crawl_job_log.stage — do not change one without the other.

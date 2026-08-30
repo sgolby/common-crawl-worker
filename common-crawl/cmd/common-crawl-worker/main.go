@@ -43,8 +43,10 @@ package main
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/signal"
@@ -76,6 +78,13 @@ const (
 	// staleWorkerAfter is how long a worker's heartbeat may be silent before
 	// its running jobs are requeued. Three missed heartbeats.
 	staleWorkerAfter = 5 * time.Minute
+
+	defaultJobPacingSeconds = 10
+
+	// jobPacingCap is the ceiling the inter-job pause backs off to. Doubling
+	// from the 10s default (10, 20, 40, ... 2560, 5120) — 5120s (~85min) is
+	// the first step past one hour, so this is that step.
+	jobPacingCap = 5120 * time.Second
 )
 
 // worker holds everything the runner and the API both need.
@@ -101,6 +110,15 @@ type worker struct {
 
 	pollInterval      time.Duration
 	heartbeatInterval time.Duration
+
+	// jobPacingBase is the floor of the pause drainQueue takes between
+	// common_crawl_job runs (COMMON_CRAWL_JOB_PACING_SECONDS, default 10s).
+	// jobPacingDelay is the pause actually used for the next job: it doubles
+	// (capped at jobPacingCap) whenever a job fails with pipeline.ErrRateLimited,
+	// and halves back toward the base after each job that doesn't. Touched only
+	// from runClaimLoop's single goroutine, so it needs no lock.
+	jobPacingBase  time.Duration
+	jobPacingDelay time.Duration
 
 	// wake carries advisory kicks from the control API to the claim loop. It is
 	// buffered and non-blocking: several kicks arriving at once collapse into
@@ -167,7 +185,16 @@ func main() {
 
 	config.LoadEnv(*envFile)
 
-	logger := log.New(os.Stdout, "", log.LstdFlags|log.LUTC)
+	logPath := envOr("COMMON_CRAWL_LOG_FILE", "/home/crawler/logs/common-crawl-worker.log")
+	var out io.Writer = os.Stdout
+	if err := os.MkdirAll(filepath.Dir(logPath), 0755); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: could not create log dir: %v\n", err)
+	} else if logFile, err := os.OpenFile(logPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: could not open log file %s: %v\n", logPath, err)
+	} else {
+		out = io.MultiWriter(os.Stdout, logFile)
+	}
+	logger := log.New(out, "", log.LstdFlags|log.LUTC)
 
 	c, err := newWorker(logger)
 	if err != nil {
@@ -251,6 +278,8 @@ func newWorker(logger *log.Logger) (*worker, error) {
 		return nil, err
 	}
 
+	jobPacingBase := time.Duration(envInt("COMMON_CRAWL_JOB_PACING_SECONDS", defaultJobPacingSeconds)) * time.Second
+
 	c := &worker{
 		store:             jobstore.New(db),
 		nutchStore:        nutchjobstore.New(db),
@@ -262,6 +291,8 @@ func newWorker(logger *log.Logger) (*worker, error) {
 		secret:            os.Getenv("COMMON_CRAWL_API_SECRET"),
 		pollInterval:      time.Duration(envInt("COMMON_CRAWL_POLL_SECONDS", defaultPollSeconds)) * time.Second,
 		heartbeatInterval: time.Duration(envInt("COMMON_CRAWL_HEARTBEAT_SECONDS", defaultHeartbeatSeconds)) * time.Second,
+		jobPacingBase:     jobPacingBase,
+		jobPacingDelay:    jobPacingBase,
 		wake:              make(chan struct{}, 1),
 		nutchWake:         make(chan struct{}, 1),
 		probeWake:         make(chan struct{}, 1),
@@ -508,7 +539,51 @@ func (c *worker) drainQueue(ctx context.Context) {
 			return
 		}
 
-		c.runJob(ctx, job)
+		jobErr := c.runJob(ctx, job)
+		c.applyJobPacing(jobErr)
+		if !c.sleepPacing(ctx) {
+			return
+		}
+	}
+}
+
+// applyJobPacing adjusts jobPacingDelay for the next job based on how the one
+// that just ran finished: a Common-Crawl rate-limit doubles it (capped at
+// jobPacingCap), anything else decays it back toward jobPacingBase.
+func (c *worker) applyJobPacing(jobErr error) {
+	if errors.Is(jobErr, pipeline.ErrRateLimited) {
+		if c.jobPacingDelay < c.jobPacingBase {
+			c.jobPacingDelay = c.jobPacingBase
+		} else {
+			c.jobPacingDelay *= 2
+			if c.jobPacingDelay > jobPacingCap {
+				c.jobPacingDelay = jobPacingCap
+			}
+		}
+		c.logger.Printf("rate limited by Common Crawl; pausing %s before the next job", c.jobPacingDelay)
+		return
+	}
+	if c.jobPacingDelay > c.jobPacingBase {
+		c.jobPacingDelay /= 2
+		if c.jobPacingDelay < c.jobPacingBase {
+			c.jobPacingDelay = c.jobPacingBase
+		}
+	}
+}
+
+// sleepPacing pauses for jobPacingDelay before the next claim, returning
+// false if the context was cancelled first.
+func (c *worker) sleepPacing(ctx context.Context) bool {
+	if c.jobPacingDelay <= 0 {
+		return ctx.Err() == nil
+	}
+	t := time.NewTimer(c.jobPacingDelay)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
 	}
 }
 

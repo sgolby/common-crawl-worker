@@ -62,7 +62,9 @@ func normalizeSingleURL(raw string) string {
 	}
 	host := strings.ToLower(wwwNumRe.ReplaceAllString(u.Host, ""))
 	path := u.Path
-	if path != "/" {
+	if path == "" {
+		path = "/"
+	} else if path != "/" {
 		path = strings.TrimSuffix(path, "/")
 	}
 	result := host + path
@@ -209,8 +211,8 @@ func scanBlocksForSingleURL(ctx context.Context, cfg Config, lg Logger, base str
 			consecutive++
 			logf(lg, LevelWarn, StageCDXList, "block %d of %d failed: %v", i+1, len(blocks), err)
 			if consecutive >= singleURLMaxConsecFailures {
-				return nil, fmt.Errorf("aborting: %d consecutive block-fetch failures (likely rate-limited by Common Crawl CDN)",
-					singleURLMaxConsecFailures)
+				return nil, fmt.Errorf("aborting: %d consecutive block-fetch failures (likely rate-limited by Common Crawl CDN): %w",
+					singleURLMaxConsecFailures, ErrRateLimited)
 			}
 			continue
 		}

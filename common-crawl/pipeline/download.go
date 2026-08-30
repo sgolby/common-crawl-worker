@@ -146,9 +146,11 @@ type DownloadResult struct {
 // DownloadSegments fetches the segments listed for crawl + host into
 // <WARCBaseDir>/<host>/<crawl>/.
 //
-// maxNew caps how many *new* segments are fetched (0 means no cap); segments
-// already on disk at the correct size are skipped and do not count against it.
-// That makes a re-run after a cancel resume rather than restart.
+// maxNew caps the segment TOTAL for this domain/crawl, present + new (0 means
+// no cap): segments already on disk at the correct size count toward it, so a
+// requeue after a partial run tops the domain up to maxNew rather than fetching
+// another maxNew on top of what is already there. A re-run still resumes
+// rather than restarting, it just stops once the total is reached.
 func DownloadSegments(ctx context.Context, cfg Config, lg Logger, crawl, target string, maxNew int, onProgress ProgressFunc) (DownloadResult, error) {
 	var res DownloadResult
 
@@ -182,7 +184,7 @@ func DownloadSegments(ctx context.Context, cfg Config, lg Logger, crawl, target 
 	total := len(segments)
 	if maxNew > 0 && maxNew < total {
 		logf(lg, LevelInfo, StageDownload,
-			"%s segments listed; capped at %d new this run", commaInt(total), maxNew)
+			"%s segments listed; capped at %d total for this domain", commaInt(total), maxNew)
 	} else {
 		logf(lg, LevelInfo, StageDownload, "%s segment(s) to fetch into %s", commaInt(total), outDir)
 	}
@@ -240,9 +242,17 @@ func DownloadSegments(ctx context.Context, cfg Config, lg Logger, crawl, target 
 			"%d segment(s) skipped - still in cooldown after an earlier HTTP failure", cooldownSkipped)
 	}
 
-	if maxNew > 0 && len(toFetch) > maxNew {
-		logf(lg, LevelInfo, StageDownload, "%d segment(s) already present; capping remaining at %d new", skippedUpFront, maxNew)
-		toFetch = toFetch[:maxNew]
+	if maxNew > 0 {
+		remaining := maxNew - skippedUpFront
+		if remaining < 0 {
+			remaining = 0
+		}
+		if len(toFetch) > remaining {
+			logf(lg, LevelInfo, StageDownload,
+				"%d segment(s) already present; fetching %d more to reach the %d segment target",
+				skippedUpFront, remaining, maxNew)
+			toFetch = toFetch[:remaining]
+		}
 	}
 	res.Requested = len(toFetch) + skippedUpFront
 
@@ -362,8 +372,8 @@ func DownloadSegments(ctx context.Context, cfg Config, lg Logger, crawl, target 
 					if httpErrCount >= maxHTTPErrors {
 						halt()
 						_ = saveFailureState(outDir, failState)
-						abortErr = fmt.Errorf("aborting after %d HTTP errors (last was %d) - backing off %s",
-							httpErrCount, sr.httpCode, commonCrawlBaseURL)
+						abortErr = fmt.Errorf("aborting after %d HTTP errors (last was %d) - backing off %s: %w",
+							httpErrCount, sr.httpCode, commonCrawlBaseURL, ErrRateLimited)
 						logf(lg, LevelError, StageDownload, "%v", abortErr)
 						for collected < len(toFetch) {
 							<-results

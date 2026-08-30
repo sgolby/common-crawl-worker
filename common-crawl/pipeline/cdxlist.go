@@ -32,6 +32,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -55,7 +56,27 @@ const (
 	// blocksPerPageFile groups blocks into page-NNNNN.jsonl files, keeping the
 	// output shape the downstream tools expect.
 	blocksPerPageFile = 5
+
+	// Abort the listing once this many blocks have come back 403/429 (rate
+	// limited) or 5xx. Those codes mean data.commoncrawl.org is blocking or
+	// struggling — every remaining block would fail the same way, and it looks
+	// identical to "this domain has no blocks in the crawl" unless we stop and
+	// say so. A domain that is genuinely absent never reaches this path: it
+	// simply has no blocks in its SURT range (handled above, before fetching
+	// starts) rather than blocks that fail to fetch.
+	maxCDXRateLimitErrors = 3
 )
+
+// cdxBlockHTTPError carries the HTTP status code from a failed block fetch so
+// the caller can tell a rate-limit/server error apart from a bad range or a
+// missing index file.
+type cdxBlockHTTPError struct {
+	code int
+}
+
+func (e *cdxBlockHTTPError) Error() string {
+	return fmt.Sprintf("unexpected HTTP status %d", e.code)
+}
 
 const commonCrawlDataURL = "https://data.commoncrawl.org"
 
@@ -118,6 +139,7 @@ func ListCDX(ctx context.Context, cfg Config, lg Logger, crawl, target string, o
 
 	total := 0
 	failed := 0
+	rateLimitErrs := 0
 
 	for i, b := range blocks {
 		if err := checkCancelled(ctx); err != nil {
@@ -132,6 +154,15 @@ func ListCDX(ctx context.Context, cfg Config, lg Logger, crawl, target string, o
 			failed++
 			logf(lg, LevelWarn, StageCDXList, "block %d of %d (%s) failed: %v",
 				i+1, len(blocks), b.file, err)
+
+			var herr *cdxBlockHTTPError
+			if errors.As(err, &herr) && (herr.code == http.StatusTooManyRequests || herr.code == http.StatusForbidden || herr.code >= 500) {
+				rateLimitErrs++
+				if rateLimitErrs >= maxCDXRateLimitErrors {
+					return total, fmt.Errorf("aborting after %d block(s) came back %d - data.commoncrawl.org is blocking or unavailable, not confirming %s is absent from %s: %w",
+						rateLimitErrs, herr.code, host, crawl, ErrRateLimited)
+				}
+			}
 			continue
 		}
 
@@ -342,8 +373,9 @@ func rangeFetch(ctx context.Context, cfg Config, url string, offset, length int6
 		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 			resp.Body.Close()
 			// A 4xx here is a bad range or a missing index file; retrying will
-			// not fix either.
-			lastErr = fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
+			// not fix either. 403/429 is the exception — that is rate limiting,
+			// not a bad request, so the caller needs the code to tell them apart.
+			lastErr = &cdxBlockHTTPError{code: resp.StatusCode}
 			if resp.StatusCode >= 400 && resp.StatusCode < 500 {
 				break
 			}
@@ -362,7 +394,7 @@ func rangeFetch(ctx context.Context, cfg Config, url string, offset, length int6
 		return data, nil
 	}
 
-	return nil, fmt.Errorf("failed after %d attempt(s): %v", blockMaxRetries, lastErr)
+	return nil, fmt.Errorf("failed after %d attempt(s): %w", blockMaxRetries, lastErr)
 }
 
 // filterBlock decompresses one block and keeps the records inside [lo, hi) with
