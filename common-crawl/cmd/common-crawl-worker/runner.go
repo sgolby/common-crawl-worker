@@ -50,6 +50,22 @@ func (c *worker) runJob(ctx context.Context, job *jobstore.Job) error {
 
 	c.logger.Printf("job %d: %s %s", job.ID, job.JobType, job.Domain)
 	lg := c.jobLogger(jobCtx, job.ID)
+
+	// Disk check before every job. Import jobs write large amounts of data;
+	// probe/retopic jobs do not, but a consistent pre-run check avoids surprises.
+	c.mu.Lock()
+	diskFull := c.diskFull
+	diskStatus := c.diskStatus
+	c.mu.Unlock()
+	if diskFull {
+		msg := fmt.Sprintf("disk full (%s) — job not run", diskStatus)
+		lg.Log(pipeline.LevelError, pipeline.StageDiskFull, msg)
+		if ferr := c.store.FailWithStage(context.Background(), job.ID, pipeline.StageDiskFull, "Disk Full - Job not run"); ferr != nil {
+			c.logger.Printf("job %d: could not mark disk-full: %v", job.ID, ferr)
+		}
+		return pipeline.ErrDiskFull
+	}
+
 	lg.Log(pipeline.LevelInfo, "", fmt.Sprintf("starting %s for %s on %s", job.JobType, job.Domain, c.workerID))
 
 	var (
@@ -643,7 +659,7 @@ func (c *worker) jobLogger(ctx context.Context, jobID uint64) pipeline.Logger {
 
 // progressWriter turns stage progress into throttled counter writes.
 func (c *worker) progressWriter(ctx context.Context, jobID uint64) pipeline.ProgressFunc {
-	var last time.Time
+	last := time.Now()
 	return func(p pipeline.Progress) {
 		if time.Since(last) < progressWriteInterval {
 			return

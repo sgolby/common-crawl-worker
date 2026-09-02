@@ -24,6 +24,13 @@ import (
 	"time"
 )
 
+
+// ErrDiskFull is returned when a disk check shows less than MinFreeGB free on
+// any ext4 partition. The worker treats it as a hard stop — the job is marked
+// failed rather than retried, and no further jobs are claimed until space is
+// available.
+var ErrDiskFull = errors.New("disk full")
+
 // ErrRateLimited marks an error as caused by Common Crawl's CDN blocking or
 // throttling us (403/429/5xx), rather than a bad request or an absent
 // domain. Wrap it with fmt.Errorf("...: %w", ErrRateLimited) at the point a
@@ -44,6 +51,7 @@ const (
 	StageNotPresent = "not_present" // probe: domain absent from this crawl (not an error)
 	StageZeroPages  = "zero_pages"  // cdx_verify: domain absent or has 0 pages in this crawl
 	StagePartial    = "partial"     // import: completed but some segments had download errors
+	StageDiskFull   = "disk_full"   // job refused because a partition has < MinFreeGB free
 )
 
 // Log levels, matching common_crawl_job_log.level.
@@ -112,9 +120,29 @@ type Config struct {
 	NutchScriptsDir string
 
 	// DownloadConcurrency is how many WARC segment HTTP Range requests run in
-	// parallel inside DownloadSegments. 0 or 1 means serial (original behaviour).
-	// Set via COMMON_CRAWL_DOWNLOAD_CONCURRENCY; recommended 8-16.
+	// parallel inside DownloadSegments. 0 or 1 means serial. Default 1.
+	// Set via COMMON_CRAWL_DOWNLOAD_CONCURRENCY.
 	DownloadConcurrency int
+
+	// WARCWholeFileThreshold: when a single WARC file contributes at least this
+	// many segments, download the whole file and extract ranges locally rather
+	// than issuing one range request per segment. 0 disables. Default 300.
+	WARCWholeFileThreshold int
+
+	// RangeCoalesceGapMB: merge adjacent range requests from the same WARC file
+	// when the gap between them is smaller than this many megabytes. 0 disables.
+	// Default 1.
+	RangeCoalesceGapMB int
+
+	// CommonCrawlBaseURL overrides the default data.commoncrawl.org endpoint.
+	// Set to "https://commoncrawl.s3.amazonaws.com" to bypass CloudFront.
+	CommonCrawlBaseURL string
+
+	// RequestIntervalMS is the minimum number of milliseconds between HTTP
+	// requests to data.commoncrawl.org. Shared across all download goroutines.
+	// 0 disables pacing (not recommended). Default 200.
+	// Set via COMMON_CRAWL_REQUEST_INTERVAL_MS.
+	RequestIntervalMS int
 }
 
 // DefaultConfig returns the values the CLI tools use, with URLDumpBaseDir

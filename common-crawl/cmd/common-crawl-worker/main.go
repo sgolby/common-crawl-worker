@@ -164,6 +164,11 @@ type worker struct {
 	configMu     sync.RWMutex
 	capabilities []string // nil = all non-probe types; non-nil = only these types
 	enabled      bool     // false = stop claiming new jobs
+
+	// diskFull and diskStatus are updated every minute by runDiskCheck.
+	// Guarded by mu. diskFull blocks new jobs from being claimed.
+	diskFull   bool
+	diskStatus string
 }
 
 func main() {
@@ -221,12 +226,13 @@ func main() {
 	apiSrv := c.startAPI()
 
 	var wg sync.WaitGroup
-	wg.Add(5)
+	wg.Add(6)
 	go func() { defer wg.Done(); c.runClaimLoop(ctx) }()
 	go func() { defer wg.Done(); c.runNutchClaimLoop(ctx) }()
 	go func() { defer wg.Done(); c.runProbeClaimLoop(ctx) }()
 	go func() { defer wg.Done(); c.runScreenshotClaimLoop(ctx) }()
 	go func() { defer wg.Done(); c.runHeartbeat(ctx) }()
+	go func() { defer wg.Done(); c.runDiskCheck(ctx) }()
 
 	<-ctx.Done()
 	logger.Printf("shutdown requested, finishing current work")
@@ -375,7 +381,9 @@ func pipelineConfigFromEnv() (pipeline.Config, error) {
 	if cfg.URLDumpBaseDir == "" {
 		return cfg, fmt.Errorf("no CDX listing root: set COMMON_CRAWL_URL_DUMP_DIR")
 	}
-	cfg.DownloadConcurrency = envInt("COMMON_CRAWL_DOWNLOAD_CONCURRENCY", 8)
+	cfg.DownloadConcurrency = envInt("COMMON_CRAWL_DOWNLOAD_CONCURRENCY", 1)
+	cfg.RangeCoalesceGapMB = envInt("COMMON_CRAWL_COALESCE_GAP_MB", 50)
+	cfg.RequestIntervalMS = envInt("COMMON_CRAWL_REQUEST_INTERVAL_MS", 200)
 	return cfg, nil
 }
 
@@ -526,6 +534,13 @@ func (c *worker) drainQueue(ctx context.Context) {
 		if !c.isEnabled() {
 			return
 		}
+		c.mu.Lock()
+		diskFull := c.diskFull
+		c.mu.Unlock()
+		if diskFull {
+			c.logger.Printf("disk full — skipping claim until space is available")
+			return
+		}
 
 		accepted := c.importAcceptedTypes()
 		job, err := c.store.ClaimNext(ctx, c.workerID, accepted)
@@ -608,6 +623,40 @@ func (c *worker) runHeartbeat(ctx context.Context) {
 				continue
 			}
 			c.noteDBWrite()
+		}
+	}
+}
+
+// runDiskCheck polls disk free space every minute and updates diskFull/diskStatus.
+// A full disk blocks new jobs from being claimed; existing jobs are not cancelled.
+func (c *worker) runDiskCheck(ctx context.Context) {
+	check := func() {
+		ds, err := pipeline.CheckDisk()
+		if err != nil {
+			c.logger.Printf("disk check: %v", err)
+			return
+		}
+		c.mu.Lock()
+		c.diskFull = ds.Full
+		c.diskStatus = ds.Status
+		c.mu.Unlock()
+		if ds.Full {
+			c.logger.Printf("disk full (%s) — not claiming new jobs until space is available", ds.Status)
+		}
+		if dbErr := c.store.SetDiskStatus(context.Background(), c.workerID, ds.Status); dbErr != nil {
+			c.logger.Printf("disk check: persist status: %v", dbErr)
+		}
+	}
+	check()
+
+	ticker := time.NewTicker(60 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			check()
 		}
 	}
 }

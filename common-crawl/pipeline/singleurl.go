@@ -341,7 +341,13 @@ func DownloadOneSegment(ctx context.Context, cfg Config, lg Logger, crawl, host 
 
 	logf(lg, LevelInfo, StageDownload, "downloading %s", seg.Filename)
 	client := &http.Client{Timeout: downloadTimeout}
-	_, err = downloadSegment(ctx, client, cfg, seg, outPath)
+	rj := rangeJob{
+		filename: seg.Filename,
+		start:    seg.Offset,
+		end:      seg.Offset + seg.Length - 1,
+		segments: []Segment{seg},
+	}
+	_, _, err = downloadRangeJob(ctx, client, cfg, rj, outDir)
 	if err != nil {
 		return "", err
 	}

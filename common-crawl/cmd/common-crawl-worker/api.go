@@ -70,6 +70,11 @@ type statusResponse struct {
 	// HeartbeatWritten reports whether the side-effect heartbeat succeeded.
 	HeartbeatWritten bool   `json:"heartbeat_written"`
 	HeartbeatError   string `json:"heartbeat_error,omitempty"`
+
+	// DiskFull is true when any ext4 partition has < 5 GB free.
+	DiskFull   bool   `json:"disk_full,omitempty"`
+	// DiskStatus is a short summary, e.g. "/ 85% /var 72%".
+	DiskStatus string `json:"disk_status,omitempty"`
 }
 
 func (c *worker) startAPI() *http.Server {
@@ -139,6 +144,8 @@ func (c *worker) handleStatus(w http.ResponseWriter, r *http.Request) {
 		NutchCurrentStage: c.nutchCurrentStage,
 		UptimeSecs:        int64(time.Since(c.startedAt).Seconds()),
 		PollIntervalSecs:  int64(c.pollInterval / time.Second),
+		DiskFull:          c.diskFull,
+		DiskStatus:        c.diskStatus,
 	}
 	if !c.lastDBWrite.IsZero() {
 		resp.LastDBWriteSecs = int64(time.Since(c.lastDBWrite).Seconds())

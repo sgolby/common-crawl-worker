@@ -87,11 +87,22 @@ type Job struct {
 // Store is the worker's database access. It holds no state beyond the
 // handle, so it is safe to share across goroutines.
 type Store struct {
-	db *sql.DB
+	db        *sql.DB
+	serverLoc *time.Location
 }
 
-// New wraps an open, verified *sql.DB.
-func New(db *sql.DB) *Store { return &Store{db: db} }
+// New wraps an open, verified *sql.DB and detects the DB server's timezone
+// so timestamps written from this worker land in the correct local time.
+func New(db *sql.DB) *Store {
+	loc := time.UTC
+	var tz string
+	if err := db.QueryRow("SELECT @@system_time_zone").Scan(&tz); err == nil {
+		if l, err := time.LoadLocation(tz); err == nil {
+			loc = l
+		}
+	}
+	return &Store{db: db, serverLoc: loc}
+}
 
 // DB exposes the underlying handle for callers that need it — the topic
 // resolver takes an *sql.DB directly.
@@ -406,6 +417,22 @@ func (s *Store) Fail(ctx context.Context, jobID uint64, msg string) error {
 	return nil
 }
 
+// FailWithStage marks a job failed, also recording the stage at which it stopped.
+func (s *Store) FailWithStage(ctx context.Context, jobID uint64, stage, msg string) error {
+	if len(msg) > maxErrorText {
+		msg = msg[:maxErrorText]
+	}
+	now := time.Now()
+	_, err := s.db.ExecContext(ctx, `/* worker */
+		UPDATE common_crawl_job
+		   SET state = 'failed', stage = ?, error_text = ?, finish_time = ?, update_time = ?
+		 WHERE id = ?`, stage, msg, now, now, jobID)
+	if err != nil {
+		return fmt.Errorf("fail job with stage: %w", err)
+	}
+	return nil
+}
+
 // MarkCancelled records that a job stopped because it was asked to.
 func (s *Store) MarkCancelled(ctx context.Context, jobID uint64) error {
 	now := time.Now()
@@ -516,7 +543,7 @@ func (s *Store) Heartbeat(ctx context.Context, workerID, state string, currentJo
 	if currentJobID != 0 {
 		jobArg = currentJobID
 	}
-	now := time.Now()
+	now := time.Now().In(s.serverLoc)
 	_, err := s.db.ExecContext(ctx, `/* worker */
 		UPDATE common_crawl_worker
 		   SET state = ?, current_job_id = ?, heartbeat_time = ?, update_time = ?
@@ -536,6 +563,18 @@ func (s *Store) SetWorkerError(ctx context.Context, workerID, msg string) error 
 	_, err := s.db.ExecContext(ctx, `/* worker */
 		UPDATE common_crawl_worker SET last_error = ?, update_time = ? WHERE worker_id = ?`,
 		nullIfEmpty(msg), time.Now(), workerID)
+	return err
+}
+
+// SetDiskStatus persists the latest disk space summary from CheckDisk so the
+// Admin panel can display it without needing a live probe on every page load.
+func (s *Store) SetDiskStatus(ctx context.Context, workerID, status string) error {
+	if len(status) > 100 {
+		status = status[:100]
+	}
+	_, err := s.db.ExecContext(ctx, `/* worker */
+		UPDATE common_crawl_worker SET disk_status = ?, update_time = ? WHERE worker_id = ?`,
+		nullIfEmpty(status), time.Now(), workerID)
 	return err
 }
 

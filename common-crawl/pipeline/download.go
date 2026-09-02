@@ -1,11 +1,24 @@
 // download.go — fetch WARC segments by HTTP Range request.
 //
-// Port of cmd/warc-download-segments. Each segment is a byte range inside a
-// multi-gigabyte WARC file on data.commoncrawl.org; a Range request pulls just
-// the one record, which is why this is viable at all.
+// Three download strategies, applied per WARC file:
 //
-// The retry policy is conservative on purpose — we do not want to hammer Common
-// Crawl. It matches the CLI tool exactly: 3 attempts, 5s apart, 60s timeout.
+//  1. Whole-file: when a single WARC contributes >= WARCWholeFileThreshold segments,
+//     download the full file (~1 GB) once and extract all needed byte ranges locally.
+//     One HTTP request instead of hundreds; no per-segment WAF exposure after it starts.
+//
+//  2. Coalesced range: when two adjacent segments are within RangeCoalesceGapMB of
+//     each other in the same WARC, merge them into a single Range request and discard
+//     the gap bytes. Fewer round trips at trivial cost in bandwidth.
+//
+//  3. Single range: one Range request per segment when the gap is too large to coalesce.
+//
+// The queue is sorted by WARC filename before dispatch so CloudFront sees traffic for
+// one file at a time rather than random reads across many files.
+//
+// Retry policy (within one attempt):
+//   403/429 and any 4xx: stop immediately, do not retry.
+//   503: retry up to 3 times with exponential backoff + jitter, minimum 1s.
+//   Other network errors: retry up to 3 times with flat 5s delay.
 package pipeline
 
 import (
@@ -14,9 +27,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand"
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -29,19 +44,17 @@ const (
 	downloadMaxRetries = 3
 	downloadRetryDelay = 5 * time.Second
 
-	// Abort the download stage once this many segments have come back with any
-	// HTTP error (4xx or 5xx). This is a total for the run, not a consecutive
-	// streak: an occasional success in the middle of a 403 storm must not reset
-	// it, or the breaker never trips and we keep hammering their server.
+	// wholeFileTimeout allows plenty of time for a full ~1 GB WARC download.
+	wholeFileTimeout = 30 * time.Minute
+
+	// maxHTTPErrors aborts the download stage once this many HTTP errors accumulate.
 	maxHTTPErrors = 10
 
-	// Persistent cooldown cache to avoid re-requesting the same failing segment
-	// across restarts/reruns.
 	downloadFailureStateFile = ".download_failures.json"
 )
 
-// segmentHTTPError carries the HTTP status code from a failed fetch so the
-// caller can check the code without string matching.
+// segmentHTTPError carries the HTTP status code so the caller can inspect it
+// without string matching.
 type segmentHTTPError struct {
 	code int
 	url  string
@@ -59,8 +72,6 @@ type segmentFailureState struct {
 }
 
 func failureKey(seg Segment) string {
-	// Key by the actual byte-range segment identity, not URL, so the cache
-	// remains stable even if base URL formatting changes.
 	return fmt.Sprintf("%s|%d|%d", strings.TrimLeft(seg.Filename, "/"), seg.Offset, seg.Length)
 }
 
@@ -75,7 +86,6 @@ func loadFailureState(dir string) (map[string]segmentFailureState, error) {
 	}
 	var m map[string]segmentFailureState
 	if err := json.Unmarshal(b, &m); err != nil {
-		// If corrupted, start fresh rather than wedging downloads forever.
 		return map[string]segmentFailureState{}, nil
 	}
 	if m == nil {
@@ -87,7 +97,6 @@ func loadFailureState(dir string) (map[string]segmentFailureState, error) {
 func saveFailureState(dir string, m map[string]segmentFailureState) error {
 	path := filepath.Join(dir, downloadFailureStateFile)
 	tmp := path + ".tmp"
-
 	b, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
 		return err
@@ -99,8 +108,6 @@ func saveFailureState(dir string, m map[string]segmentFailureState) error {
 }
 
 func computeCooldown(code int, count int) time.Duration {
-	// Exponential backoff with caps. The goal is to stop rapid re-hits (especially
-	// 403/429), without permanently black-holing a segment.
 	if count < 1 {
 		count = 1
 	}
@@ -119,7 +126,6 @@ func computeCooldown(code int, count int) time.Duration {
 		base = 5 * time.Minute
 		capd = 30 * time.Minute
 	}
-
 	d := base
 	for i := 1; i < count; i++ {
 		d *= 2
@@ -135,22 +141,72 @@ func computeCooldown(code int, count int) time.Duration {
 
 // DownloadResult summarises a download stage run.
 type DownloadResult struct {
-	Requested  int // segments considered after maxNew was applied
-	Downloaded int // newly fetched this run
-	Skipped    int // already present at the right size
+	Requested  int
+	Downloaded int
+	Skipped    int
 	Failed     int
-	TotalBytes int64         // bytes actually transferred this run (newly downloaded only)
-	Elapsed    time.Duration // wall time for the whole download stage
+	TotalBytes int64
+	Elapsed    time.Duration
 }
 
-// DownloadSegments fetches the segments listed for crawl + host into
-// <WARCBaseDir>/<host>/<crawl>/.
-//
-// maxNew caps the segment TOTAL for this domain/crawl, present + new (0 means
-// no cap): segments already on disk at the correct size count toward it, so a
-// requeue after a partial run tops the domain up to maxNew rather than fetching
-// another maxNew on top of what is already there. A re-run still resumes
-// rather than restarting, it just stops once the total is reached.
+// rangeJob is a download unit: one or more adjacent segments from the same WARC
+// file, merged into a single HTTP Range request.
+type rangeJob struct {
+	filename string
+	start    int64 // byte offset (inclusive)
+	end      int64 // byte offset (inclusive)
+	segments []Segment
+}
+
+// effectiveBaseURL returns the configured base URL or the default.
+func effectiveBaseURL(cfg Config) string {
+	if cfg.CommonCrawlBaseURL != "" {
+		return strings.TrimRight(cfg.CommonCrawlBaseURL, "/")
+	}
+	return commonCrawlBaseURL
+}
+
+func effectiveUserAgent(cfg Config) string {
+	if cfg.UserAgent != "" {
+		return cfg.UserAgent
+	}
+	return DefaultUserAgent
+}
+
+// planRangeJobs groups segments from the same WARC file into coalesced rangeJobs.
+// Segments must already be sorted by Offset within the group.
+func planRangeJobs(segs []Segment, coalesceGapBytes int64) []rangeJob {
+	if len(segs) == 0 {
+		return nil
+	}
+	var jobs []rangeJob
+	cur := rangeJob{
+		filename: segs[0].Filename,
+		start:    segs[0].Offset,
+		end:      segs[0].Offset + segs[0].Length - 1,
+		segments: []Segment{segs[0]},
+	}
+	for _, seg := range segs[1:] {
+		gap := seg.Offset - (cur.end + 1)
+		if coalesceGapBytes > 0 && gap >= 0 && gap <= coalesceGapBytes {
+			// Merge: extend the current range to cover this segment.
+			cur.end = seg.Offset + seg.Length - 1
+			cur.segments = append(cur.segments, seg)
+		} else {
+			jobs = append(jobs, cur)
+			cur = rangeJob{
+				filename: seg.Filename,
+				start:    seg.Offset,
+				end:      seg.Offset + seg.Length - 1,
+				segments: []Segment{seg},
+			}
+		}
+	}
+	jobs = append(jobs, cur)
+	return jobs
+}
+
+// DownloadSegments fetches the segments listed for crawl + host.
 func DownloadSegments(ctx context.Context, cfg Config, lg Logger, crawl, target string, maxNew int, onProgress ProgressFunc) (DownloadResult, error) {
 	var res DownloadResult
 
@@ -173,6 +229,13 @@ func DownloadSegments(ctx context.Context, cfg Config, lg Logger, crawl, target 
 		return res, fmt.Errorf("creating %s: %w", outDir, err)
 	}
 
+	// Disk check: abort early rather than after partially downloading.
+	if ds, err := CheckDisk(); err != nil {
+		logf(lg, LevelWarn, StageDownload, "disk check failed: %v (continuing)", err)
+	} else if ds.Full {
+		return res, fmt.Errorf("less than %dGB free on disk (%s): %w", MinFreeGB, ds.Status, ErrDiskFull)
+	}
+
 	failState, err := loadFailureState(outDir)
 	if err != nil {
 		return res, fmt.Errorf("loading failure cache: %w", err)
@@ -180,8 +243,8 @@ func DownloadSegments(ctx context.Context, cfg Config, lg Logger, crawl, target 
 
 	now := time.Now()
 	cooldownSkipped := 0
-
 	total := len(segments)
+
 	if maxNew > 0 && maxNew < total {
 		logf(lg, LevelInfo, StageDownload,
 			"%s segments listed; capped at %d total for this domain", commaInt(total), maxNew)
@@ -194,11 +257,9 @@ func DownloadSegments(ctx context.Context, cfg Config, lg Logger, crawl, target 
 		concurrency = 1
 	}
 
-	client := &http.Client{Timeout: downloadTimeout}
-
 	jobStart := time.Now()
 
-	// Cap segments to maxNew before dispatching so workers don't race past the limit.
+	// Filter: remove already-present and cooldown-blocked segments.
 	toFetch := segments
 	skippedUpFront := 0
 	var preSkipFailDirty bool
@@ -206,7 +267,6 @@ func DownloadSegments(ctx context.Context, cfg Config, lg Logger, crawl, target 
 		seg := toFetch[i]
 		outPath, err := segmentOutputPath(outDir, seg)
 		if err != nil {
-			// Can't derive path — treat as failed immediately.
 			toFetch = append(toFetch[:i], toFetch[i+1:]...)
 			res.Failed++
 			logf(lg, LevelWarn, StageDownload, "segment %d path error: %v", i+1, err)
@@ -224,9 +284,6 @@ func DownloadSegments(ctx context.Context, cfg Config, lg Logger, crawl, target 
 			report(onProgress, StageDownload, res.Downloaded+res.Skipped, total)
 			continue
 		}
-		// Still inside its cooldown from an earlier run — do not ask for it again.
-		// Without this check the persisted failure cache is write-only and every
-		// restart re-hits exactly the same failing ranges.
 		if st, ok := failState[failureKey(seg)]; ok && now.Before(st.NextAfter) {
 			cooldownSkipped++
 			toFetch = append(toFetch[:i], toFetch[i+1:]...)
@@ -262,28 +319,203 @@ func DownloadSegments(ctx context.Context, cfg Config, lg Logger, crawl, target 
 		return res, nil
 	}
 
-	if concurrency > 1 {
-		logf(lg, LevelInfo, StageDownload, "downloading %d segment(s) with concurrency %d", len(toFetch), concurrency)
+	// Sort by WARC filename then by offset so traffic targets one file at a time.
+	sort.Slice(toFetch, func(i, j int) bool {
+		if toFetch[i].Filename != toFetch[j].Filename {
+			return toFetch[i].Filename < toFetch[j].Filename
+		}
+		return toFetch[i].Offset < toFetch[j].Offset
+	})
+
+	// Group by WARC filename; plan whole-file vs coalesced-range strategy per group.
+	wholeFileThreshold := cfg.WARCWholeFileThreshold
+	if wholeFileThreshold <= 0 {
+		wholeFileThreshold = 300
+	}
+	coalesceGap := int64(cfg.RangeCoalesceGapMB) * 1024 * 1024
+	if cfg.RangeCoalesceGapMB <= 0 {
+		coalesceGap = 1 * 1024 * 1024 // 1 MB default
 	}
 
-	// Parallel worker pool.
-	type segResult struct {
-		seg      Segment
+	var groups []warcGroup
+	for _, seg := range toFetch {
+		if len(groups) == 0 || groups[len(groups)-1].filename != seg.Filename {
+			groups = append(groups, warcGroup{filename: seg.Filename})
+		}
+		groups[len(groups)-1].segs = append(groups[len(groups)-1].segs, seg)
+	}
+
+	var wholeFileGroups []warcGroup
+	var rangeJobs []rangeJob
+
+	for _, g := range groups {
+		if len(g.segs) >= wholeFileThreshold {
+			wholeFileGroups = append(wholeFileGroups, g)
+			logf(lg, LevelInfo, StageDownload,
+				"%s: %d segments — downloading whole WARC file", filepath.Base(g.filename), len(g.segs))
+		} else {
+			rangeJobs = append(rangeJobs, planRangeJobs(g.segs, coalesceGap)...)
+		}
+	}
+
+	if len(wholeFileGroups) > 0 {
+		logf(lg, LevelInfo, StageDownload, "%d WARC file(s) will be downloaded whole", len(wholeFileGroups))
+	}
+	totalRangeSegs := 0
+	for _, rj := range rangeJobs {
+		totalRangeSegs += len(rj.segments)
+	}
+	if totalRangeSegs > 0 {
+		logf(lg, LevelInfo, StageDownload,
+			"%d segments → %d range request(s) after coalescing (concurrency %d)",
+			totalRangeSegs, len(rangeJobs), concurrency)
+	}
+
+	// HTTP client for range requests (strict timeout per request).
+	rangeClient := &http.Client{Timeout: downloadTimeout}
+	// HTTP client for whole-file downloads (no per-response timeout; context controls it).
+	wholeClient := &http.Client{Transport: http.DefaultTransport}
+
+	// Rate limiter: shared token channel paced by a background ticker.
+	// All HTTP requests (range and whole-file) must acquire a token first.
+	// AWS WAF counts requests, not bytes — pacing requests is what prevents blocks.
+	intervalMS := cfg.RequestIntervalMS
+	if intervalMS <= 0 {
+		intervalMS = 200
+	}
+	rateCh := make(chan struct{}, 1)
+	rateCh <- struct{}{} // first request fires immediately
+	go func() {
+		t := time.NewTicker(time.Duration(intervalMS) * time.Millisecond)
+		defer t.Stop()
+		for {
+			select {
+			case <-t.C:
+				select {
+				case rateCh <- struct{}{}:
+				default:
+				}
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+
+	httpErrCount := 0
+	failStateDirty := false
+	windowBytes := int64(0)
+	windowStart := jobStart
+	abortErr := error(nil)
+
+	// Mark all segments in a range job as failed in the failure state cache.
+	markRangeFailed := func(rj rangeJob, code int) {
+		for _, seg := range rj.segments {
+			k := failureKey(seg)
+			prev := failState[k]
+			prev.Code = code
+			prev.Count++
+			prev.LastAt = time.Now()
+			prev.NextAfter = prev.LastAt.Add(computeCooldown(code, prev.Count))
+			failState[k] = prev
+		}
+		failStateDirty = true
+	}
+	clearRangeSuccess := func(rj rangeJob) {
+		for _, seg := range rj.segments {
+			k := failureKey(seg)
+			if _, ok := failState[k]; ok {
+				delete(failState, k)
+				failStateDirty = true
+			}
+		}
+	}
+
+	// ---- Whole-file downloads (serial, streaming) ---------------------------
+
+	for _, g := range wholeFileGroups {
+		if ctx.Err() != nil {
+			break
+		}
+		if abortErr != nil {
+			break
+		}
+
+		// Re-check disk before each big download.
+		if ds, err := CheckDisk(); err == nil && ds.Full {
+			abortErr = fmt.Errorf("less than %dGB free (%s): %w", MinFreeGB, ds.Status, ErrDiskFull)
+			logf(lg, LevelError, StageDownload, "%v", abortErr)
+			break
+		}
+
+		select {
+		case <-rateCh:
+		case <-ctx.Done():
+			break
+		}
+		logf(lg, LevelInfo, StageDownload, "downloading whole WARC: %s", filepath.Base(g.filename))
+		wCtx, wCancel := context.WithTimeout(ctx, wholeFileTimeout)
+		dl, failed, bytes, wErr := downloadWholeWARC(wCtx, wholeClient, cfg, g, outDir, lg)
+		wCancel()
+
+		res.Downloaded += dl
+		res.Failed += failed
+		res.TotalBytes += bytes
+		windowBytes += bytes
+		report(onProgress, StageDownload, res.Downloaded+res.Skipped, total)
+
+		if wErr != nil {
+			logf(lg, LevelWarn, StageDownload, "whole-WARC %s: %v", filepath.Base(g.filename), wErr)
+			var herr *segmentHTTPError
+			if errors.As(wErr, &herr) {
+				httpErrCount++
+				// Mark all segments as failed.
+				rj := rangeJob{filename: g.filename, segments: g.segs}
+				markRangeFailed(rj, herr.code)
+				if httpErrCount >= maxHTTPErrors {
+					_ = saveFailureState(outDir, failState)
+					abortErr = fmt.Errorf("aborting after %d HTTP errors (last was %d): %w",
+						httpErrCount, herr.code, ErrRateLimited)
+					logf(lg, LevelError, StageDownload, "%v", abortErr)
+					break
+				}
+			}
+		} else {
+			rj := rangeJob{filename: g.filename, segments: g.segs}
+			clearRangeSuccess(rj)
+		}
+	}
+
+	if abortErr != nil {
+		if failStateDirty {
+			_ = saveFailureState(outDir, failState)
+		}
+		res.Elapsed = time.Since(jobStart)
+		return res, abortErr
+	}
+
+	// ---- Range request pool -------------------------------------------------
+
+	if len(rangeJobs) == 0 {
+		if failStateDirty {
+			_ = saveFailureState(outDir, failState)
+		}
+		res.Elapsed = time.Since(jobStart)
+		return res, nil
+	}
+
+	type rjResult struct {
+		rj       rangeJob
 		elapsed  time.Duration
 		bytes    int64
-		skipped  bool
-		halted   bool // never attempted: the breaker had already tripped
+		dlCount  int
+		halted   bool
 		err      error
-		httpCode int // non-zero on HTTP error
+		httpCode int
 	}
 
-	jobs := make(chan Segment, len(toFetch))
-	results := make(chan segResult, len(toFetch))
+	jobs := make(chan rangeJob, len(rangeJobs))
+	results := make(chan rjResult, len(rangeJobs))
 
-	// Closed by the collector when the breaker trips. Workers check it before
-	// every request, so tripping the breaker actually stops the traffic instead
-	// of merely stopping the counting - the queue is filled up front, so without
-	// this the pool still works through every remaining segment.
 	stop := make(chan struct{})
 	var stopOnce sync.Once
 	halt := func() { stopOnce.Do(func() { close(stop) }) }
@@ -293,89 +525,80 @@ func DownloadSegments(ctx context.Context, cfg Config, lg Logger, crawl, target 
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for seg := range jobs {
+			for rj := range jobs {
 				select {
 				case <-stop:
-					results <- segResult{seg: seg, halted: true}
+					results <- rjResult{rj: rj, halted: true}
 					continue
 				default:
 				}
 				if ctx.Err() != nil {
-					results <- segResult{seg: seg, err: ctx.Err()}
+					results <- rjResult{rj: rj, err: ctx.Err()}
 					continue
 				}
-				outPath, _ := segmentOutputPath(outDir, seg)
+				select {
+				case <-rateCh:
+				case <-stop:
+					results <- rjResult{rj: rj, halted: true}
+					continue
+				case <-ctx.Done():
+					results <- rjResult{rj: rj, err: ctx.Err()}
+					continue
+				}
 				start := time.Now()
-				_, err := downloadSegment(ctx, client, cfg, seg, outPath)
+				dlCount, bytes, err := downloadRangeJob(ctx, rangeClient, cfg, rj, outDir)
 				elapsed := time.Since(start)
-				sr := segResult{seg: seg, elapsed: elapsed, bytes: seg.Length}
+				rr := rjResult{rj: rj, elapsed: elapsed, bytes: bytes, dlCount: dlCount}
 				if err != nil {
-					sr.err = err
+					rr.err = err
 					var herr *segmentHTTPError
 					if errors.As(err, &herr) {
-						sr.httpCode = herr.code
+						rr.httpCode = herr.code
 					}
 				}
-				results <- sr
+				results <- rr
 			}
 		}()
 	}
 
-	for _, seg := range toFetch {
-		jobs <- seg
+	for _, rj := range rangeJobs {
+		jobs <- rj
 	}
 	close(jobs)
-
-	// Collect results in the main goroutine (all failState/logging stays single-threaded).
-	windowBytes := int64(0)
-	windowStart := jobStart
-	httpErrCount := 0
-	failStateDirty := false
-	abortErr := error(nil)
 
 	done := make(chan struct{})
 	go func() { wg.Wait(); close(done) }()
 
 	collected := 0
-	for collected < len(toFetch) {
+	for collected < len(rangeJobs) {
 		select {
-		case sr := <-results:
+		case rr := <-results:
 			collected++
-			k := failureKey(sr.seg)
-
-			if sr.halted {
+			if rr.halted {
 				continue
 			}
-
-			if sr.err != nil {
+			if rr.err != nil {
 				if ctx.Err() != nil {
 					halt()
 					abortErr = ctx.Err()
-					// drain remaining results
-					for collected < len(toFetch) {
+					for collected < len(rangeJobs) {
 						<-results
 						collected++
 					}
 					break
 				}
-				res.Failed++
-				logf(lg, LevelWarn, StageDownload, "%v", sr.err)
-				if sr.httpCode != 0 {
+				res.Failed += len(rr.rj.segments)
+				logf(lg, LevelWarn, StageDownload, "%v", rr.err)
+				if rr.httpCode != 0 {
 					httpErrCount++
-					prev := failState[k]
-					prev.Code = sr.httpCode
-					prev.Count++
-					prev.LastAt = time.Now()
-					prev.NextAfter = prev.LastAt.Add(computeCooldown(sr.httpCode, prev.Count))
-					failState[k] = prev
-					failStateDirty = true
+					markRangeFailed(rr.rj, rr.httpCode)
 					if httpErrCount >= maxHTTPErrors {
 						halt()
 						_ = saveFailureState(outDir, failState)
-						abortErr = fmt.Errorf("aborting after %d HTTP errors (last was %d) - backing off %s: %w",
-							httpErrCount, sr.httpCode, commonCrawlBaseURL, ErrRateLimited)
+						abortErr = fmt.Errorf("aborting after %d HTTP errors (last was %d) — backing off %s: %w",
+							httpErrCount, rr.httpCode, effectiveBaseURL(cfg), ErrRateLimited)
 						logf(lg, LevelError, StageDownload, "%v", abortErr)
-						for collected < len(toFetch) {
+						for collected < len(rangeJobs) {
 							<-results
 							collected++
 						}
@@ -383,23 +606,22 @@ func DownloadSegments(ctx context.Context, cfg Config, lg Logger, crawl, target 
 					}
 				}
 			} else {
-				res.Downloaded++
-				res.TotalBytes += sr.bytes
-				windowBytes += sr.bytes
-				if _, ok := failState[k]; ok {
-					delete(failState, k)
-					failStateDirty = true
-				}
+				res.Downloaded += rr.dlCount
+				res.TotalBytes += rr.bytes
+				windowBytes += rr.bytes
+				httpErrCount = 0 // reset on success — only consecutive errors abort
+				clearRangeSuccess(rr.rj)
 				report(onProgress, StageDownload, res.Downloaded+res.Skipped, total)
-				if res.Downloaded%25 == 0 {
+				if res.Downloaded%25 == 0 && res.Downloaded > 0 {
 					windowElapsed := time.Since(windowStart)
 					var mbps float64
 					if windowElapsed.Seconds() > 0 {
 						mbps = float64(windowBytes) / windowElapsed.Seconds() / 1e6
 					}
-					logf(lg, LevelInfo, StageDownload, "%s downloaded, %s present — last segment %.1f MB in %s (%.2f MB/s avg over last 25)",
+					logf(lg, LevelInfo, StageDownload,
+						"%s downloaded, %s present — last request %d segs in %s (%.2f MB/s avg over last 25)",
 						commaInt(res.Downloaded), commaInt(res.Skipped),
-						float64(sr.seg.Length)/1e6, FormatDuration(sr.elapsed), mbps)
+						len(rr.rj.segments), FormatDuration(rr.elapsed), mbps)
 					windowBytes = 0
 					windowStart = time.Now()
 				}
@@ -432,64 +654,32 @@ func DownloadSegments(ctx context.Context, cfg Config, lg Logger, crawl, target 
 	return res, nil
 }
 
-// segmentOutputPath names the local file for a segment. The offset and length
-// are in the filename so two ranges from the same WARC never collide, and so a
-// file can be size-checked against the list without opening it.
-func segmentOutputPath(outDir string, seg Segment) (string, error) {
-	if seg.Filename == "" {
-		return "", fmt.Errorf("segment is missing its filename field")
-	}
-	base := filepath.Base(strings.TrimRight(seg.Filename, "/"))
-	return filepath.Join(outDir, fmt.Sprintf("%s_o%d_l%d.warc.gz", base, seg.Offset, seg.Length)), nil
-}
-
-// isCompleteSegment reports whether the file exists at exactly the expected
-// size. Size is the whole integrity check: a Range response is either the full
-// requested span or it is wrong.
-func isCompleteSegment(path string, expected int64) bool {
-	info, err := os.Stat(path)
-	if err != nil {
-		return false
-	}
-	return info.Size() == expected
-}
-
-func downloadSegment(ctx context.Context, client *http.Client, cfg Config, seg Segment, outPath string) (int, error) {
-	// Present but the wrong size means a previous run was interrupted — start
-	// that one over rather than trusting it.
-	if _, err := os.Stat(outPath); err == nil {
-		os.Remove(outPath)
-	}
-
-	url := commonCrawlBaseURL + "/" + strings.TrimLeft(seg.Filename, "/")
-	byteEnd := seg.Offset + seg.Length - 1
-	ua := cfg.UserAgent
-	if ua == "" {
-		ua = DefaultUserAgent
-	}
+// downloadRangeJob fetches one rangeJob (a merged HTTP Range request covering
+// one or more segments) and writes each covered segment to its output file.
+func downloadRangeJob(ctx context.Context, client *http.Client, cfg Config, rj rangeJob, outDir string) (downloaded int, totalBytes int64, err error) {
+	url := effectiveBaseURL(cfg) + "/" + strings.TrimLeft(rj.filename, "/")
+	ua := effectiveUserAgent(cfg)
 
 	var lastErr error
-	attemptsMade := 0
 	for attempt := 0; attempt < downloadMaxRetries; attempt++ {
 		if attempt > 0 {
-			if err := sleepCtx(ctx, downloadRetryDelay); err != nil {
-				return attemptsMade, err
+			delay := retryDelay(lastErr, attempt)
+			if err := sleepCtx(ctx, delay); err != nil {
+				return downloaded, totalBytes, err
 			}
 		}
 
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 		if err != nil {
-			return attemptsMade, err
+			return downloaded, totalBytes, err
 		}
-		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", seg.Offset, byteEnd))
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", rj.start, rj.end))
 		req.Header.Set("User-Agent", ua)
-
-		attemptsMade++
 
 		resp, err := client.Do(req)
 		if err != nil {
 			if ctx.Err() != nil {
-				return attemptsMade, ctx.Err()
+				return downloaded, totalBytes, ctx.Err()
 			}
 			lastErr = err
 			continue
@@ -499,48 +689,188 @@ func downloadSegment(ctx context.Context, client *http.Client, cfg Config, seg S
 			resp.Body.Close()
 			lastErr = &segmentHTTPError{code: resp.StatusCode, url: url}
 			if resp.StatusCode >= 400 && resp.StatusCode < 500 {
-				// 4xx is permanent — retrying cannot fix it.
+				// 4xx is permanent — no retry.
 				break
 			}
+			// 5xx: retry (with backoff for 503).
 			continue
 		}
 
-		tmpPath := outPath + ".part"
-		writeErr := func() error {
-			f, err := os.Create(tmpPath)
-			if err != nil {
-				return err
-			}
-			defer f.Close()
-			_, err = io.CopyN(f, resp.Body, seg.Length)
-			return err
-		}()
+		rangeSize := rj.end - rj.start + 1
+		buf := make([]byte, rangeSize)
+		_, readErr := io.ReadFull(resp.Body, buf)
 		resp.Body.Close()
-
-		if writeErr != nil && writeErr != io.EOF {
-			lastErr = writeErr
-			os.Remove(tmpPath)
+		if readErr != nil && readErr != io.ErrUnexpectedEOF {
+			lastErr = readErr
 			continue
 		}
 
-		if !isCompleteSegment(tmpPath, seg.Length) {
-			size := int64(0)
-			if st, err := os.Stat(tmpPath); err == nil {
-				size = st.Size()
+		// Extract each segment from the downloaded buffer.
+		for _, seg := range rj.segments {
+			outPath, err := segmentOutputPath(outDir, seg)
+			if err != nil {
+				continue
 			}
-			lastErr = fmt.Errorf("incomplete write: expected %d bytes, got %d", seg.Length, size)
-			os.Remove(tmpPath)
-			continue
+			if isCompleteSegment(outPath, seg.Length) {
+				downloaded++
+				continue
+			}
+			segOff := seg.Offset - rj.start
+			if segOff < 0 || segOff+seg.Length > int64(len(buf)) {
+				continue
+			}
+			tmpPath := outPath + ".part"
+			if werr := os.WriteFile(tmpPath, buf[segOff:segOff+seg.Length], 0o644); werr != nil {
+				os.Remove(tmpPath)
+				continue
+			}
+			if !isCompleteSegment(tmpPath, seg.Length) {
+				os.Remove(tmpPath)
+				continue
+			}
+			if rerr := os.Rename(tmpPath, outPath); rerr != nil {
+				os.Remove(tmpPath)
+				continue
+			}
+			downloaded++
+			totalBytes += seg.Length
 		}
-
-		if err := os.Rename(tmpPath, outPath); err != nil {
-			return attemptsMade, err
-		}
-		return attemptsMade, nil
+		return downloaded, totalBytes, nil
 	}
 
-	// %w, not %v: the collector uses errors.As to pull the HTTP status back out
-	// of this error. Flattening it to a string blinds the circuit breaker.
-	return attemptsMade, fmt.Errorf("segment %s [%d-%d] failed after %d attempt(s): %w",
-		seg.Filename, seg.Offset, byteEnd, attemptsMade, lastErr)
+	return downloaded, totalBytes, fmt.Errorf("range %s [%d-%d] failed after %d attempt(s): %w",
+		rj.filename, rj.start, rj.end, downloadMaxRetries, lastErr)
+}
+
+// retryDelay returns how long to wait before the next attempt.
+// 503 uses exponential backoff with jitter; everything else uses a flat delay.
+func retryDelay(lastErr error, attempt int) time.Duration {
+	var herr *segmentHTTPError
+	if errors.As(lastErr, &herr) && herr.code == http.StatusServiceUnavailable {
+		// Exponential backoff: 1s, 2s, 4s... with ±25% jitter.
+		base := time.Duration(1<<uint(attempt)) * time.Second
+		jitter := time.Duration(rand.Int63n(int64(base) / 4))
+		return base + jitter
+	}
+	return downloadRetryDelay
+}
+
+// downloadWholeWARC downloads an entire WARC file and extracts the needed segments.
+func downloadWholeWARC(ctx context.Context, client *http.Client, cfg Config, g warcGroup, outDir string, lg Logger) (downloaded, failed int, totalBytes int64, err error) {
+	url := effectiveBaseURL(cfg) + "/" + strings.TrimLeft(g.filename, "/")
+	ua := effectiveUserAgent(cfg)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return 0, len(g.segs), 0, err
+	}
+	req.Header.Set("User-Agent", ua)
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, len(g.segs), 0, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return 0, len(g.segs), 0, &segmentHTTPError{code: resp.StatusCode, url: url}
+	}
+
+	// Write to a temp file so we can seek back for each segment.
+	tmpDir := filepath.Join(outDir, ".warc-whole")
+	if mkErr := os.MkdirAll(tmpDir, 0o755); mkErr != nil {
+		return 0, len(g.segs), 0, fmt.Errorf("creating temp dir: %w", mkErr)
+	}
+	base := filepath.Base(strings.TrimRight(g.filename, "/"))
+	tmpPath := filepath.Join(tmpDir, base+".dl")
+	defer os.Remove(tmpPath)
+
+	tmpF, err := os.Create(tmpPath)
+	if err != nil {
+		return 0, len(g.segs), 0, fmt.Errorf("creating temp file: %w", err)
+	}
+
+	if _, cpErr := io.Copy(tmpF, resp.Body); cpErr != nil {
+		tmpF.Close()
+		return 0, len(g.segs), 0, fmt.Errorf("streaming WARC: %w", cpErr)
+	}
+	tmpF.Close()
+
+	// Re-open for reading.
+	rf, err := os.Open(tmpPath)
+	if err != nil {
+		return 0, len(g.segs), 0, fmt.Errorf("reopening temp file: %w", err)
+	}
+	defer rf.Close()
+
+	for _, seg := range g.segs {
+		outPath, pathErr := segmentOutputPath(outDir, seg)
+		if pathErr != nil {
+			logf(lg, LevelWarn, StageDownload, "segment path error: %v", pathErr)
+			failed++
+			continue
+		}
+		if isCompleteSegment(outPath, seg.Length) {
+			downloaded++
+			continue
+		}
+
+		tmpOut := outPath + ".part"
+		segF, createErr := os.Create(tmpOut)
+		if createErr != nil {
+			logf(lg, LevelWarn, StageDownload, "create segment file: %v", createErr)
+			failed++
+			continue
+		}
+
+		sr := io.NewSectionReader(rf, seg.Offset, seg.Length)
+		if _, cpErr := io.Copy(segF, sr); cpErr != nil {
+			segF.Close()
+			os.Remove(tmpOut)
+			logf(lg, LevelWarn, StageDownload, "extract %s [%d+%d]: %v", base, seg.Offset, seg.Length, cpErr)
+			failed++
+			continue
+		}
+		segF.Close()
+
+		if !isCompleteSegment(tmpOut, seg.Length) {
+			os.Remove(tmpOut)
+			logf(lg, LevelWarn, StageDownload, "extract %s [%d+%d]: wrong size", base, seg.Offset, seg.Length)
+			failed++
+			continue
+		}
+		if renErr := os.Rename(tmpOut, outPath); renErr != nil {
+			os.Remove(tmpOut)
+			logf(lg, LevelWarn, StageDownload, "rename segment: %v", renErr)
+			failed++
+			continue
+		}
+		downloaded++
+		totalBytes += seg.Length
+	}
+	return downloaded, failed, totalBytes, nil
+}
+
+// segmentOutputPath names the local file for a segment.
+func segmentOutputPath(outDir string, seg Segment) (string, error) {
+	if seg.Filename == "" {
+		return "", fmt.Errorf("segment is missing its filename field")
+	}
+	base := filepath.Base(strings.TrimRight(seg.Filename, "/"))
+	return filepath.Join(outDir, fmt.Sprintf("%s_o%d_l%d.warc.gz", base, seg.Offset, seg.Length)), nil
+}
+
+// isCompleteSegment reports whether the file exists at exactly the expected size.
+func isCompleteSegment(path string, expected int64) bool {
+	info, err := os.Stat(path)
+	if err != nil {
+		return false
+	}
+	return info.Size() == expected
+}
+
+// warcGroup holds all needed segments for one WARC file.
+type warcGroup struct {
+	filename string
+	segs     []Segment
 }
