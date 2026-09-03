@@ -197,7 +197,7 @@ func main() {
 	} else if logFile, err := os.OpenFile(logPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644); err != nil {
 		fmt.Fprintf(os.Stderr, "warning: could not open log file %s: %v\n", logPath, err)
 	} else {
-		out = io.MultiWriter(os.Stdout, logFile)
+		out = io.MultiWriter(logFile, os.Stdout)
 	}
 	logger := log.New(out, "", log.LstdFlags|log.LUTC)
 
