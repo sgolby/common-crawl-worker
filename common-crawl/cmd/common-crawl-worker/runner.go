@@ -365,80 +365,112 @@ func (c *worker) runImportJob(ctx context.Context, job *jobstore.Job, lg pipelin
 		return fmt.Sprintf("%s: 0 segments", job.Domain), nil
 	}
 
-	// ---- Download --------------------------------------------------------
-	c.setStage(ctx, job.ID, pipeline.StageDownload)
-	if err := c.checkCancel(ctx, job.ID); err != nil {
-		return "", err
-	}
-
-	dl, err := pipeline.DownloadSegments(ctx, c.cfg, lg, crawl, job.Domain, job.MaxSegments,
-		c.progressWriter(ctx, job.ID))
-	if err != nil {
-		return "", fmt.Errorf("downloading segments for %s: %w", job.Domain, err)
-	}
-	done := dl.Downloaded + dl.Skipped
-	_ = c.store.UpdateCounters(ctx, job.ID, jobstore.Counters{SegmentsDone: &done})
-	c.noteDBWrite()
-
-	if done == 0 {
-		return "", fmt.Errorf("no segments were downloaded for %s", job.Domain)
-	}
-
-	// ---- Ingest ----------------------------------------------------------
-	c.setStage(ctx, job.ID, pipeline.StageIngest)
-	if err := c.checkCancel(ctx, job.ID); err != nil {
-		return "", err
-	}
+	// ---- Download + Ingest (batched) ------------------------------------
+	// Download batchSize segments, index them, then download the next batch.
+	// This means segments already on disk are searchable even if the job is
+	// stopped before all N thousand have been fetched.
 
 	opts := pipeline.IngestOptions{Topic: job.Topic, Subcollection: crawl}
 	if job.Topic == "" {
-		// No explicit topic: resolve each URL through url_topic_map. A database
-		// failure here stops the job rather than mislabelling everything.
 		opts.Resolver = pipeline.NewTopicResolver(c.db)
 	}
 
-	ingestStart := time.Now()
-	ing, err := pipeline.IngestToSolr(ctx, c.cfg, lg, crawl, job.Domain, opts,
-		c.progressWriter(ctx, job.ID))
-	ingestElapsed := time.Since(ingestStart)
+	batchSize := c.ingestBatchSize
+	var (
+		dlTotalBytes  int64
+		dlTotalElapsed time.Duration
+		totalIndexed  int
+		totalFailed   int
+		indexedFiles  int // WARC files already ingested; used as SkipFiles on next pass
+		dlTotDone     int
+	)
 
-	indexed, failed := ing.Indexed, ing.Failed
-	_ = c.store.UpdateCounters(ctx, job.ID, jobstore.Counters{
-		DocsIndexed: &indexed,
-		DocsFailed:  &failed,
-	})
-	c.noteDBWrite()
+	for {
+		if err := c.checkCancel(ctx, job.ID); err != nil {
+			return "", err
+		}
 
-	if err != nil {
-		return "", fmt.Errorf("indexing %s: %w", job.Domain, err)
+		// Download: target = already-indexed files + one more batch.
+		// job.MaxSegments (0 = unlimited) is respected as an overall cap.
+		iterTarget := indexedFiles + batchSize
+		if job.MaxSegments > 0 && iterTarget > job.MaxSegments {
+			iterTarget = job.MaxSegments
+		}
+
+		c.setStage(ctx, job.ID, pipeline.StageDownload)
+		dl, err := pipeline.DownloadSegments(ctx, c.cfg, lg, crawl, job.Domain, iterTarget,
+			c.progressWriter(ctx, job.ID))
+		if err != nil {
+			return "", fmt.Errorf("downloading segments for %s: %w", job.Domain, err)
+		}
+		dlTotalBytes += dl.TotalBytes
+		dlTotalElapsed += dl.Elapsed
+		done := dl.Downloaded + dl.Skipped
+		dlTotDone = done
+		_ = c.store.UpdateCounters(ctx, job.ID, jobstore.Counters{SegmentsDone: &done})
+		c.noteDBWrite()
+
+		if dl.Downloaded == 0 {
+			// Nothing new on disk — either all caught up or max_segments reached.
+			break
+		}
+
+		// Ingest only the newly downloaded files by skipping the ones already done.
+		c.setStage(ctx, job.ID, pipeline.StageIngest)
+		batchOpts := opts
+		batchOpts.SkipFiles = indexedFiles
+		ing, ingErr := pipeline.IngestToSolr(ctx, c.cfg, lg, crawl, job.Domain, batchOpts,
+			c.progressWriter(ctx, job.ID))
+
+		indexedFiles += ing.Files
+		totalIndexed += ing.Indexed
+		totalFailed += ing.Failed
+		_ = c.store.UpdateCounters(ctx, job.ID, jobstore.Counters{
+			DocsIndexed: &totalIndexed,
+			DocsFailed:  &totalFailed,
+		})
+		c.noteDBWrite()
+
+		if ingErr != nil {
+			return "", fmt.Errorf("indexing %s: %w", job.Domain, ingErr)
+		}
+		lg.Log(pipeline.LevelInfo, pipeline.StageIngest, fmt.Sprintf(
+			"batch complete: %d indexed this pass (%d total so far)", ing.Indexed, totalIndexed))
+
+		if job.MaxSegments > 0 && dlTotDone >= job.MaxSegments {
+			break
+		}
+	}
+
+	if dlTotDone == 0 {
+		return "", fmt.Errorf("no segments were downloaded for %s", job.Domain)
 	}
 
 	// ---- Summary ---------------------------------------------------------
 	totalElapsed := time.Since(jobStart)
 	var dlSpeed string
-	if dl.Elapsed.Seconds() > 0 && dl.TotalBytes > 0 {
-		mbps := float64(dl.TotalBytes) / dl.Elapsed.Seconds() / 1e6
-		dlSpeed = fmt.Sprintf("%.2f GB @ %.2f MB/s", float64(dl.TotalBytes)/1e9, mbps)
+	if dlTotalElapsed.Seconds() > 0 && dlTotalBytes > 0 {
+		mbps := float64(dlTotalBytes) / dlTotalElapsed.Seconds() / 1e6
+		dlSpeed = fmt.Sprintf("%.2f GB @ %.2f MB/s", float64(dlTotalBytes)/1e9, mbps)
 	} else {
-		dlSpeed = fmt.Sprintf("%d segments (skipped/cached)", dl.Skipped)
+		dlSpeed = fmt.Sprintf("%d segments (skipped/cached)", dlTotDone)
 	}
 	lg.Log(pipeline.LevelInfo, "", fmt.Sprintf(
-		"=== summary: probe %s | cdx_list %s | download %s (%s) | ingest %s | total %s — %d indexed, %d failed ===",
+		"=== summary: probe %s | cdx_list %s | download+ingest %s (%s) | total %s — %d indexed, %d failed ===",
 		pipeline.FormatDuration(probeElapsed),
 		pipeline.FormatDuration(cdxElapsed),
-		pipeline.FormatDuration(dl.Elapsed),
+		pipeline.FormatDuration(dlTotalElapsed),
 		dlSpeed,
-		pipeline.FormatDuration(ingestElapsed),
 		pipeline.FormatDuration(totalElapsed),
-		ing.Indexed, ing.Failed,
+		totalIndexed, totalFailed,
 	))
 
-	if ing.Failed > 0 {
+	if totalFailed > 0 {
 		lg.Log(pipeline.LevelWarn, pipeline.StagePartial,
-			fmt.Sprintf("%d segment(s) could not be downloaded — %d indexed, %d failed", ing.Failed, ing.Indexed, ing.Failed))
+			fmt.Sprintf("%d segment(s) had errors — %d indexed, %d failed", totalFailed, totalIndexed, totalFailed))
 		c.setStage(ctx, job.ID, pipeline.StagePartial)
 	}
-	return fmt.Sprintf("%s in %s: %d indexed, %d failed", job.Domain, crawl, ing.Indexed, ing.Failed), nil
+	return fmt.Sprintf("%s in %s: %d indexed, %d failed", job.Domain, crawl, totalIndexed, totalFailed), nil
 }
 
 // runCDXVerifyJob runs probe + CDX listing only. If the listing returns 0

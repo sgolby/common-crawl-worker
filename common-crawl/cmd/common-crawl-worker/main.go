@@ -169,6 +169,10 @@ type worker struct {
 	// Guarded by mu. diskFull blocks new jobs from being claimed.
 	diskFull   bool
 	diskStatus string
+
+	// ingestBatchSize is how many segments to download before triggering an
+	// ingest pass. Set via COMMON_CRAWL_INGEST_BATCH_SIZE (default 25).
+	ingestBatchSize int
 }
 
 func main() {
@@ -285,6 +289,10 @@ func newWorker(logger *log.Logger) (*worker, error) {
 	}
 
 	jobPacingBase := time.Duration(envInt("COMMON_CRAWL_JOB_PACING_SECONDS", defaultJobPacingSeconds)) * time.Second
+	ingestBatchSize := envInt("COMMON_CRAWL_INGEST_BATCH_SIZE", 25)
+	if ingestBatchSize < 1 {
+		ingestBatchSize = 25
+	}
 
 	c := &worker{
 		store:             jobstore.New(db),
@@ -299,6 +307,7 @@ func newWorker(logger *log.Logger) (*worker, error) {
 		heartbeatInterval: time.Duration(envInt("COMMON_CRAWL_HEARTBEAT_SECONDS", defaultHeartbeatSeconds)) * time.Second,
 		jobPacingBase:     jobPacingBase,
 		jobPacingDelay:    jobPacingBase,
+		ingestBatchSize:   ingestBatchSize,
 		wake:              make(chan struct{}, 1),
 		nutchWake:         make(chan struct{}, 1),
 		probeWake:         make(chan struct{}, 1),
@@ -424,7 +433,7 @@ func (c *worker) importAcceptedTypes() []string {
 	for _, t := range caps {
 		capSet[t] = true
 	}
-	var out []string
+	out := []string{}
 	for _, t := range []string{jobstore.TypeImport, jobstore.TypeImportURL, jobstore.TypeRetopic} {
 		if capSet[t] {
 			out = append(out, t)
