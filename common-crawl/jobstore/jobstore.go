@@ -600,7 +600,7 @@ func (s *Store) ReclaimAbandoned(ctx context.Context, staleAfter time.Duration) 
 		  JOIN common_crawl_worker w ON w.worker_id = j.worker_id
 		   SET j.state = 'queued', j.stage = NULL, j.worker_id = NULL,
 		       j.claim_time = NULL, j.update_time = ?,
-		       j.error_text = 'requeued: the worker holding this job stopped reporting'
+		       j.error_text = CONCAT('requeued: worker ', w.worker_id, ' stopped reporting')
 		 WHERE j.state = 'running'
 		   AND (w.heartbeat_time IS NULL OR w.heartbeat_time < ?)`,
 		time.Now(), cutoff)

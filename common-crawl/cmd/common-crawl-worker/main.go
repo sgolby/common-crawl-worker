@@ -66,7 +66,7 @@ import (
 )
 
 // version is bumped by hand, the same way appVersion in the web application is.
-const version = "v1.00.0006"
+const version = "v1.00.0009"
 
 // Defaults. The poll interval is deliberately long: the control API is the
 // normal way work starts, and this is only the backstop for a missed call.
@@ -203,7 +203,7 @@ func main() {
 	} else {
 		out = io.MultiWriter(logFile, os.Stdout)
 	}
-	logger := log.New(out, "", log.LstdFlags|log.LUTC)
+	logger := log.New(out, "", log.LstdFlags)
 
 	c, err := newWorker(logger)
 	if err != nil {
@@ -374,6 +374,20 @@ func pipelineConfigFromEnv() (pipeline.Config, error) {
 	}
 	if v := os.Getenv("NUTCH_SCRIPTS_DIR"); v != "" {
 		cfg.NutchScriptsDir = v
+	}
+	if v := os.Getenv("NUTCH_VAR_DIR"); v != "" {
+		cfg.NutchVarDir = v
+	}
+	if cfg.NutchVarDir == "" {
+		cfg.NutchVarDir = "/var/nutch"
+	}
+	if v := os.Getenv("OUTLINK_EXTRACTOR_BIN"); v != "" {
+		cfg.OutlinkExtractorBin = v
+	}
+	if cfg.OutlinkExtractorBin == "" {
+		if home, err := os.UserHomeDir(); err == nil {
+			cfg.OutlinkExtractorBin = filepath.Join(home, "tools", "bin", "outlink-extractor")
+		}
 	}
 	if cfg.WARCBaseDir == "" {
 		cfg.WARCBaseDir = "/var/warc/segments"

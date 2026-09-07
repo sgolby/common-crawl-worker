@@ -366,9 +366,33 @@ func (c *worker) runImportJob(ctx context.Context, job *jobstore.Job, lg pipelin
 	}
 
 	// ---- Download + Ingest (batched) ------------------------------------
-	// Download batchSize segments, index them, then download the next batch.
-	// This means segments already on disk are searchable even if the job is
-	// stopped before all N thousand have been fetched.
+	// Load the output directory ONCE into a filename set (O(1) lookup), then
+	// iterate batches. Batches where every file is already on disk are skipped
+	// entirely (no download, no ingest). Batches with any missing file go
+	// through DownloadBatch, which stats only those N files, then ingest.
+	// No directory re-scan between batches.
+
+	outDir := c.cfg.WARCDir(crawl, job.Domain)
+	existing, existErr := pipeline.LoadExistingSet(outDir)
+	if existErr != nil {
+		return "", fmt.Errorf("reading existing files in %s: %w", outDir, existErr)
+	}
+	if len(existing) > 0 {
+		lg.Log(pipeline.LevelInfo, pipeline.StageDownload, fmt.Sprintf(
+			"%d file(s) already on disk — scanning batches to resume", len(existing)))
+	}
+
+	// Set SegmentsTotal once from the actual segment count so the admin screen
+	// shows the correct denominator throughout the job.
+	_ = c.store.UpdateCounters(ctx, job.ID, jobstore.Counters{SegmentsTotal: &total})
+	c.noteDBWrite()
+
+	// Read the current docs_indexed from the DB so cumulative totals survive
+	// across restarts. Failures here are non-fatal; we fall back to 0.
+	var priorIndexed int
+	_ = c.db.QueryRowContext(ctx,
+		"SELECT COALESCE(docs_indexed, 0) FROM common_crawl_job WHERE id = ?", job.ID,
+	).Scan(&priorIndexed)
 
 	opts := pipeline.IngestOptions{Topic: job.Topic, Subcollection: crawl}
 	if job.Topic == "" {
@@ -377,72 +401,82 @@ func (c *worker) runImportJob(ctx context.Context, job *jobstore.Job, lg pipelin
 
 	batchSize := c.ingestBatchSize
 	var (
-		dlTotalBytes  int64
+		dlTotalBytes   int64
 		dlTotalElapsed time.Duration
-		totalIndexed  int
-		totalFailed   int
-		indexedFiles  int // WARC files already ingested; used as SkipFiles on next pass
-		dlTotDone     int
+		totalIndexed   int
+		totalFailed    int
 	)
 
-	for {
+	batchStart := 0
+	for batchStart < total {
 		if err := c.checkCancel(ctx, job.ID); err != nil {
 			return "", err
 		}
 
-		// Download: target = already-indexed files + one more batch.
-		// job.MaxSegments (0 = unlimited) is respected as an overall cap.
-		iterTarget := indexedFiles + batchSize
-		if job.MaxSegments > 0 && iterTarget > job.MaxSegments {
-			iterTarget = job.MaxSegments
+		batchEnd := batchStart + batchSize
+		if job.MaxSegments > 0 && batchEnd > job.MaxSegments {
+			batchEnd = job.MaxSegments
+		}
+		if batchEnd > total {
+			batchEnd = total
+		}
+
+		batch := segments[batchStart:batchEnd]
+
+		// Skip batches where every file is already on disk — these were
+		// downloaded and ingested in a prior run.
+		if pipeline.BatchAllPresent(batch, outDir, existing) {
+			batchStart = batchEnd
+			done := batchStart
+			_ = c.store.UpdateCounters(ctx, job.ID, jobstore.Counters{SegmentsDone: &done})
+			c.noteDBWrite()
+			continue
 		}
 
 		c.setStage(ctx, job.ID, pipeline.StageDownload)
-		dl, err := pipeline.DownloadSegments(ctx, c.cfg, lg, crawl, job.Domain, iterTarget,
+		dl, paths, dlErr := pipeline.DownloadBatch(ctx, c.cfg, lg, outDir, batch,
 			c.progressWriter(ctx, job.ID))
-		if err != nil {
-			return "", fmt.Errorf("downloading segments for %s: %w", job.Domain, err)
-		}
 		dlTotalBytes += dl.TotalBytes
 		dlTotalElapsed += dl.Elapsed
-		done := dl.Downloaded + dl.Skipped
-		dlTotDone = done
+		batchStart = batchEnd
+		done := batchStart
 		_ = c.store.UpdateCounters(ctx, job.ID, jobstore.Counters{SegmentsDone: &done})
 		c.noteDBWrite()
+		if dlErr != nil {
+			return "", fmt.Errorf("downloading segments for %s: %w", job.Domain, dlErr)
+		}
+		lg.Log(pipeline.LevelInfo, pipeline.StageDownload, fmt.Sprintf(
+			"position: %s of %s segments done (%.1f%%)",
+			pipeline.FormatInt(batchStart), pipeline.FormatInt(total), float64(batchStart)/float64(total)*100))
 
-		if dl.Downloaded == 0 {
-			// Nothing new on disk — either all caught up or max_segments reached.
-			break
+		if len(paths) > 0 {
+			c.setStage(ctx, job.ID, pipeline.StageIngest)
+			batchOpts := opts
+			batchOpts.ExplicitFiles = paths
+			ing, ingErr := pipeline.IngestToSolr(ctx, c.cfg, lg, crawl, job.Domain, batchOpts,
+				c.progressWriter(ctx, job.ID))
+			totalIndexed += ing.Indexed
+			totalFailed += ing.Failed
+			cumulative := priorIndexed + totalIndexed
+			_ = c.store.UpdateCounters(ctx, job.ID, jobstore.Counters{
+				DocsIndexed: &cumulative,
+				DocsFailed:  &totalFailed,
+			})
+			c.noteDBWrite()
+			if ingErr != nil {
+				return "", fmt.Errorf("indexing %s: %w", job.Domain, ingErr)
+			}
+			lg.Log(pipeline.LevelInfo, pipeline.StageIngest, fmt.Sprintf(
+				"batch complete: %d indexed this pass (%s total across all runs)",
+				ing.Indexed, pipeline.FormatInt(priorIndexed+totalIndexed)))
 		}
 
-		// Ingest only the newly downloaded files by skipping the ones already done.
-		c.setStage(ctx, job.ID, pipeline.StageIngest)
-		batchOpts := opts
-		batchOpts.SkipFiles = indexedFiles
-		ing, ingErr := pipeline.IngestToSolr(ctx, c.cfg, lg, crawl, job.Domain, batchOpts,
-			c.progressWriter(ctx, job.ID))
-
-		indexedFiles += ing.Files
-		totalIndexed += ing.Indexed
-		totalFailed += ing.Failed
-		_ = c.store.UpdateCounters(ctx, job.ID, jobstore.Counters{
-			DocsIndexed: &totalIndexed,
-			DocsFailed:  &totalFailed,
-		})
-		c.noteDBWrite()
-
-		if ingErr != nil {
-			return "", fmt.Errorf("indexing %s: %w", job.Domain, ingErr)
-		}
-		lg.Log(pipeline.LevelInfo, pipeline.StageIngest, fmt.Sprintf(
-			"batch complete: %d indexed this pass (%d total so far)", ing.Indexed, totalIndexed))
-
-		if job.MaxSegments > 0 && dlTotDone >= job.MaxSegments {
+		if job.MaxSegments > 0 && batchStart >= job.MaxSegments {
 			break
 		}
 	}
 
-	if dlTotDone == 0 {
+	if dlTotalBytes == 0 && len(existing) == 0 {
 		return "", fmt.Errorf("no segments were downloaded for %s", job.Domain)
 	}
 
@@ -453,7 +487,7 @@ func (c *worker) runImportJob(ctx context.Context, job *jobstore.Job, lg pipelin
 		mbps := float64(dlTotalBytes) / dlTotalElapsed.Seconds() / 1e6
 		dlSpeed = fmt.Sprintf("%.2f GB @ %.2f MB/s", float64(dlTotalBytes)/1e9, mbps)
 	} else {
-		dlSpeed = fmt.Sprintf("%d segments (skipped/cached)", dlTotDone)
+		dlSpeed = fmt.Sprintf("%d segments (skipped/cached)", len(existing))
 	}
 	lg.Log(pipeline.LevelInfo, "", fmt.Sprintf(
 		"=== summary: probe %s | cdx_list %s | download+ingest %s (%s) | total %s — %d indexed, %d failed ===",
@@ -701,9 +735,8 @@ func (c *worker) progressWriter(ctx context.Context, jobID uint64) pipeline.Prog
 		var counters jobstore.Counters
 		switch p.Stage {
 		case pipeline.StageDownload:
-			done, total := p.Done, p.Total
+			done := p.Done
 			counters.SegmentsDone = &done
-			counters.SegmentsTotal = &total
 		case pipeline.StageIngest, pipeline.StageRetopic:
 			done := p.Done
 			counters.DocsIndexed = &done

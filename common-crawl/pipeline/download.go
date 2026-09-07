@@ -645,8 +645,8 @@ func DownloadSegments(ctx context.Context, cfg Config, lg Logger, crawl, target 
 	var speedStr string
 	if res.Elapsed.Seconds() > 0 && res.TotalBytes > 0 {
 		mbps := float64(res.TotalBytes) / res.Elapsed.Seconds() / 1e6
-		speedStr = fmt.Sprintf(" — %.2f GB transferred in %s (%.2f MB/s avg)",
-			float64(res.TotalBytes)/1e9, FormatDuration(res.Elapsed), mbps)
+		speedStr = fmt.Sprintf(" — %s transferred in %s (%.2f MB/s avg)",
+			FormatBytes(res.TotalBytes), FormatDuration(res.Elapsed), mbps)
 	}
 	logf(lg, LevelInfo, StageDownload, "download finished — %d new, %d already present, %d failed%s",
 		res.Downloaded, res.Skipped, res.Failed, speedStr)
@@ -873,4 +873,452 @@ func isCompleteSegment(path string, expected int64) bool {
 type warcGroup struct {
 	filename string
 	segs     []Segment
+}
+
+// CountAlreadyDownloaded checks how many of segs (in the order given) are
+// already fully present in outDir. It stops at the first missing or incomplete
+// file and returns the count of consecutive complete segments from the start.
+// Used by the import worker to find its resume point without scanning the
+// entire directory.
+func CountAlreadyDownloaded(segs []Segment, outDir string) int {
+	for i, seg := range segs {
+		outPath, err := segmentOutputPath(outDir, seg)
+		if err != nil || !isCompleteSegment(outPath, seg.Length) {
+			return i
+		}
+	}
+	return len(segs)
+}
+
+// LoadExistingSet reads all filenames in outDir into a set for O(1) lookup.
+// Used by the import worker to detect already-downloaded files without
+// per-segment stat calls. Call once at startup; pass the result to
+// BatchAllPresent on each batch to skip re-downloading and re-ingesting.
+func LoadExistingSet(outDir string) (map[string]struct{}, error) {
+	entries, err := os.ReadDir(outDir)
+	if os.IsNotExist(err) {
+		return make(map[string]struct{}), nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	set := make(map[string]struct{}, len(entries))
+	for _, e := range entries {
+		if !e.IsDir() {
+			set[e.Name()] = struct{}{}
+		}
+	}
+	return set, nil
+}
+
+// BatchAllPresent reports whether every segment in segs already has its
+// output file in the existing set (loaded by LoadExistingSet). When true
+// the caller can skip both download and ingest for this batch.
+func BatchAllPresent(segs []Segment, outDir string, existing map[string]struct{}) bool {
+	for _, seg := range segs {
+		path, err := segmentOutputPath(outDir, seg)
+		if err != nil {
+			return false
+		}
+		if _, ok := existing[filepath.Base(path)]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// DownloadBatch downloads exactly the given segments without re-reading the
+// segment list from disk or scanning the output directory. The caller owns
+// the segment list and passes the specific slice to fetch. Returns the output
+// paths of all segments now on disk for the given slice (already-present files
+// and newly downloaded ones), so the caller can pass them directly to ingest
+// without a directory glob.
+//
+// segs must be sorted by Filename then Offset (BuildWARCList guarantees this).
+func DownloadBatch(ctx context.Context, cfg Config, lg Logger, outDir string, segs []Segment, onProgress ProgressFunc) (DownloadResult, []string, error) {
+	var res DownloadResult
+
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		return res, nil, fmt.Errorf("creating %s: %w", outDir, err)
+	}
+
+	if ds, err := CheckDisk(); err != nil {
+		logf(lg, LevelWarn, StageDownload, "disk check failed: %v (continuing)", err)
+	} else if ds.Full {
+		return res, nil, fmt.Errorf("less than %dGB free on disk (%s): %w", MinFreeGB, ds.Status, ErrDiskFull)
+	}
+
+	failState, err := loadFailureState(outDir)
+	if err != nil {
+		return res, nil, fmt.Errorf("loading failure cache: %w", err)
+	}
+
+	now := time.Now()
+	total := len(segs)
+
+	// Stat only the given segments — no full-directory scan.
+	var toFetch []Segment
+	var onDisk []string
+	var preSkipDirty bool
+
+	for _, seg := range segs {
+		outPath, pathErr := segmentOutputPath(outDir, seg)
+		if pathErr != nil {
+			res.Failed++
+			logf(lg, LevelWarn, StageDownload, "segment path error: %v", pathErr)
+			continue
+		}
+		if isCompleteSegment(outPath, seg.Length) {
+			k := failureKey(seg)
+			if _, ok := failState[k]; ok {
+				delete(failState, k)
+				preSkipDirty = true
+			}
+			res.Skipped++
+			onDisk = append(onDisk, outPath)
+			report(onProgress, StageDownload, res.Downloaded+res.Skipped, total)
+			continue
+		}
+		if st, ok := failState[failureKey(seg)]; ok && now.Before(st.NextAfter) {
+			continue
+		}
+		toFetch = append(toFetch, seg)
+	}
+	if preSkipDirty {
+		_ = saveFailureState(outDir, failState)
+	}
+
+	if len(toFetch) == 0 {
+		res.Elapsed = 0
+		return res, onDisk, nil
+	}
+
+	// segs from BuildWARCList are already sorted by Filename then Offset;
+	// toFetch preserves that order since we iterate segs sequentially.
+
+	concurrency := cfg.DownloadConcurrency
+	if concurrency <= 1 {
+		concurrency = 1
+	}
+
+	wholeFileThreshold := cfg.WARCWholeFileThreshold
+	if wholeFileThreshold <= 0 {
+		wholeFileThreshold = 300
+	}
+	coalesceGap := int64(cfg.RangeCoalesceGapMB) * 1024 * 1024
+	if cfg.RangeCoalesceGapMB <= 0 {
+		coalesceGap = 1 * 1024 * 1024
+	}
+
+	var groups []warcGroup
+	for _, seg := range toFetch {
+		if len(groups) == 0 || groups[len(groups)-1].filename != seg.Filename {
+			groups = append(groups, warcGroup{filename: seg.Filename})
+		}
+		groups[len(groups)-1].segs = append(groups[len(groups)-1].segs, seg)
+	}
+
+	var wholeFileGroups []warcGroup
+	var rangeJobs []rangeJob
+	for _, g := range groups {
+		if len(g.segs) >= wholeFileThreshold {
+			wholeFileGroups = append(wholeFileGroups, g)
+			logf(lg, LevelInfo, StageDownload,
+				"%s: %d segments — downloading whole WARC file", filepath.Base(g.filename), len(g.segs))
+		} else {
+			rangeJobs = append(rangeJobs, planRangeJobs(g.segs, coalesceGap)...)
+		}
+	}
+	if len(wholeFileGroups) > 0 {
+		logf(lg, LevelInfo, StageDownload, "%d WARC file(s) will be downloaded whole", len(wholeFileGroups))
+	}
+	totalRangeSegs := 0
+	for _, rj := range rangeJobs {
+		totalRangeSegs += len(rj.segments)
+	}
+	if totalRangeSegs > 0 {
+		logf(lg, LevelInfo, StageDownload,
+			"%d segments → %d range request(s) after coalescing (concurrency %d)",
+			totalRangeSegs, len(rangeJobs), concurrency)
+	}
+
+	rangeClient := &http.Client{Timeout: downloadTimeout}
+	wholeClient := &http.Client{Transport: http.DefaultTransport}
+
+	intervalMS := cfg.RequestIntervalMS
+	if intervalMS <= 0 {
+		intervalMS = 200
+	}
+	rateCh := make(chan struct{}, 1)
+	rateCh <- struct{}{}
+	go func() {
+		t := time.NewTicker(time.Duration(intervalMS) * time.Millisecond)
+		defer t.Stop()
+		for {
+			select {
+			case <-t.C:
+				select {
+				case rateCh <- struct{}{}:
+				default:
+				}
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+
+	httpErrCount := 0
+	failStateDirty := false
+	windowBytes := int64(0)
+	jobStart := time.Now()
+	windowStart := jobStart
+	abortErr := error(nil)
+
+	markRangeFailed := func(rj rangeJob, code int) {
+		for _, seg := range rj.segments {
+			k := failureKey(seg)
+			prev := failState[k]
+			prev.Code = code
+			prev.Count++
+			prev.LastAt = time.Now()
+			prev.NextAfter = prev.LastAt.Add(computeCooldown(code, prev.Count))
+			failState[k] = prev
+		}
+		failStateDirty = true
+	}
+	clearRangeSuccess := func(rj rangeJob) {
+		for _, seg := range rj.segments {
+			k := failureKey(seg)
+			if _, ok := failState[k]; ok {
+				delete(failState, k)
+				failStateDirty = true
+			}
+		}
+	}
+
+	for _, g := range wholeFileGroups {
+		if ctx.Err() != nil || abortErr != nil {
+			break
+		}
+		if ds, err := CheckDisk(); err == nil && ds.Full {
+			abortErr = fmt.Errorf("less than %dGB free (%s): %w", MinFreeGB, ds.Status, ErrDiskFull)
+			logf(lg, LevelError, StageDownload, "%v", abortErr)
+			break
+		}
+		select {
+		case <-rateCh:
+		case <-ctx.Done():
+			abortErr = ctx.Err()
+			break
+		}
+		logf(lg, LevelInfo, StageDownload, "downloading whole WARC: %s", filepath.Base(g.filename))
+		wCtx, wCancel := context.WithTimeout(ctx, wholeFileTimeout)
+		dl, failed, bytes, wErr := downloadWholeWARC(wCtx, wholeClient, cfg, g, outDir, lg)
+		wCancel()
+		res.Downloaded += dl
+		res.Failed += failed
+		res.TotalBytes += bytes
+		windowBytes += bytes
+		report(onProgress, StageDownload, res.Downloaded+res.Skipped, total)
+		if wErr != nil {
+			logf(lg, LevelWarn, StageDownload, "whole-WARC %s: %v", filepath.Base(g.filename), wErr)
+			var herr *segmentHTTPError
+			if errors.As(wErr, &herr) {
+				httpErrCount++
+				rj := rangeJob{filename: g.filename, segments: g.segs}
+				markRangeFailed(rj, herr.code)
+				if httpErrCount >= maxHTTPErrors {
+					_ = saveFailureState(outDir, failState)
+					abortErr = fmt.Errorf("aborting after %d HTTP errors (last was %d): %w",
+						httpErrCount, herr.code, ErrRateLimited)
+					logf(lg, LevelError, StageDownload, "%v", abortErr)
+					break
+				}
+			}
+		} else {
+			rj := rangeJob{filename: g.filename, segments: g.segs}
+			clearRangeSuccess(rj)
+		}
+	}
+
+	if abortErr != nil {
+		if failStateDirty {
+			_ = saveFailureState(outDir, failState)
+		}
+		res.Elapsed = time.Since(jobStart)
+		return res, onDisk, abortErr
+	}
+
+	if len(rangeJobs) == 0 {
+		if failStateDirty {
+			_ = saveFailureState(outDir, failState)
+		}
+		res.Elapsed = time.Since(jobStart)
+		// Collect paths for newly downloaded whole-file segments.
+		for _, seg := range toFetch {
+			outPath, pathErr := segmentOutputPath(outDir, seg)
+			if pathErr == nil && isCompleteSegment(outPath, seg.Length) {
+				onDisk = append(onDisk, outPath)
+			}
+		}
+		return res, onDisk, nil
+	}
+
+	type rjResult struct {
+		rj       rangeJob
+		elapsed  time.Duration
+		bytes    int64
+		dlCount  int
+		halted   bool
+		err      error
+		httpCode int
+	}
+
+	batchJobs := make(chan rangeJob, len(rangeJobs))
+	results := make(chan rjResult, len(rangeJobs))
+	stop := make(chan struct{})
+	var stopOnce sync.Once
+	halt := func() { stopOnce.Do(func() { close(stop) }) }
+
+	var wg sync.WaitGroup
+	for w := 0; w < concurrency; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for rj := range batchJobs {
+				select {
+				case <-stop:
+					results <- rjResult{rj: rj, halted: true}
+					continue
+				default:
+				}
+				if ctx.Err() != nil {
+					results <- rjResult{rj: rj, err: ctx.Err()}
+					continue
+				}
+				select {
+				case <-rateCh:
+				case <-stop:
+					results <- rjResult{rj: rj, halted: true}
+					continue
+				case <-ctx.Done():
+					results <- rjResult{rj: rj, err: ctx.Err()}
+					continue
+				}
+				start := time.Now()
+				dlCount, bytes, err := downloadRangeJob(ctx, rangeClient, cfg, rj, outDir)
+				elapsed := time.Since(start)
+				rr := rjResult{rj: rj, elapsed: elapsed, bytes: bytes, dlCount: dlCount}
+				if err != nil {
+					rr.err = err
+					var herr *segmentHTTPError
+					if errors.As(err, &herr) {
+						rr.httpCode = herr.code
+					}
+				}
+				results <- rr
+			}
+		}()
+	}
+
+	for _, rj := range rangeJobs {
+		batchJobs <- rj
+	}
+	close(batchJobs)
+
+	doneCh := make(chan struct{})
+	go func() { wg.Wait(); close(doneCh) }()
+
+	collected := 0
+	for collected < len(rangeJobs) {
+		select {
+		case rr := <-results:
+			collected++
+			if rr.halted {
+				continue
+			}
+			if rr.err != nil {
+				if ctx.Err() != nil {
+					halt()
+					abortErr = ctx.Err()
+					for collected < len(rangeJobs) {
+						<-results
+						collected++
+					}
+					break
+				}
+				res.Failed += len(rr.rj.segments)
+				logf(lg, LevelWarn, StageDownload, "%v", rr.err)
+				if rr.httpCode != 0 {
+					httpErrCount++
+					markRangeFailed(rr.rj, rr.httpCode)
+					if httpErrCount >= maxHTTPErrors {
+						halt()
+						_ = saveFailureState(outDir, failState)
+						abortErr = fmt.Errorf("aborting after %d HTTP errors (last was %d): %w",
+							httpErrCount, rr.httpCode, ErrRateLimited)
+						logf(lg, LevelError, StageDownload, "%v", abortErr)
+						for collected < len(rangeJobs) {
+							<-results
+							collected++
+						}
+						break
+					}
+				}
+			} else {
+				res.Downloaded += rr.dlCount
+				res.TotalBytes += rr.bytes
+				windowBytes += rr.bytes
+				httpErrCount = 0
+				clearRangeSuccess(rr.rj)
+				report(onProgress, StageDownload, res.Downloaded+res.Skipped, total)
+				if res.Downloaded%25 == 0 && res.Downloaded > 0 {
+					windowElapsed := time.Since(windowStart)
+					var mbps float64
+					if windowElapsed.Seconds() > 0 {
+						mbps = float64(windowBytes) / windowElapsed.Seconds() / 1e6
+					}
+					logf(lg, LevelInfo, StageDownload,
+						"%s downloaded, %s present — last request %d segs in %s (%.2f MB/s avg over last 25)",
+						commaInt(res.Downloaded), commaInt(res.Skipped),
+						len(rr.rj.segments), FormatDuration(rr.elapsed), mbps)
+					windowBytes = 0
+					windowStart = time.Now()
+				}
+			}
+		}
+	}
+	<-doneCh
+
+	if failStateDirty {
+		if err := saveFailureState(outDir, failState); err != nil {
+			logf(lg, LevelWarn, StageDownload, "failed to save failure cache: %v", err)
+		}
+	}
+
+	if abortErr != nil {
+		res.Elapsed = time.Since(jobStart)
+		return res, onDisk, abortErr
+	}
+
+	res.Elapsed = time.Since(jobStart)
+
+	// Collect paths of newly downloaded files (only these N segments — cheap).
+	for _, seg := range toFetch {
+		outPath, pathErr := segmentOutputPath(outDir, seg)
+		if pathErr == nil && isCompleteSegment(outPath, seg.Length) {
+			onDisk = append(onDisk, outPath)
+		}
+	}
+
+	var speedStr string
+	if res.Elapsed.Seconds() > 0 && res.TotalBytes > 0 {
+		mbps := float64(res.TotalBytes) / res.Elapsed.Seconds() / 1e6
+		speedStr = fmt.Sprintf(" — %s transferred in %s (%.2f MB/s avg)",
+			FormatBytes(res.TotalBytes), FormatDuration(res.Elapsed), mbps)
+	}
+	logf(lg, LevelInfo, StageDownload, "batch download done — %d new, %d already present, %d failed%s",
+		res.Downloaded, res.Skipped, res.Failed, speedStr)
+
+	return res, onDisk, nil
 }

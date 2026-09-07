@@ -119,6 +119,17 @@ type Config struct {
 	// cmd/common-crawl-worker/nutchrunner.go.
 	NutchScriptsDir string
 
+	// NutchVarDir is the base directory for Nutch crawl data.
+	// Segments live at <NutchVarDir>/crawldata/<class>/segments/.
+	// Default: /var/nutch. Set via NUTCH_VAR_DIR.
+	NutchVarDir string
+
+	// OutlinkExtractorBin is the path to the outlink-extractor binary.
+	// Runs after each crawl to push external outlinks into Solr.
+	// Default: ~/tools/bin/outlink-extractor. Set via OUTLINK_EXTRACTOR_BIN.
+	// Empty string disables outlink extraction.
+	OutlinkExtractorBin string
+
 	// DownloadConcurrency is how many WARC segment HTTP Range requests run in
 	// parallel inside DownloadSegments. 0 or 1 means serial. Default 1.
 	// Set via COMMON_CRAWL_DOWNLOAD_CONCURRENCY.
@@ -245,6 +256,18 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 }
 
 // FormatDuration formats a duration as a human-readable string for log lines.
+// FormatBytes formats a byte count as KB, MB or GB depending on magnitude.
+func FormatBytes(n int64) string {
+	switch {
+	case n >= 1_000_000_000:
+		return fmt.Sprintf("%.2f GB", float64(n)/1e9)
+	case n >= 1_000_000:
+		return fmt.Sprintf("%.2f MB", float64(n)/1e6)
+	default:
+		return fmt.Sprintf("%.0f KB", float64(n)/1e3)
+	}
+}
+
 func FormatDuration(d time.Duration) string {
 	d = d.Round(time.Millisecond)
 	if d < time.Second {
@@ -261,6 +284,9 @@ func FormatDuration(d time.Duration) string {
 	}
 	return fmt.Sprintf("%dm%02ds", m, s)
 }
+
+// FormatInt formats an integer with thousands separators.
+func FormatInt(n int) string { return commaInt(n) }
 
 // commaInt formats an integer with thousands separators, for log lines.
 func commaInt(n int) string {
