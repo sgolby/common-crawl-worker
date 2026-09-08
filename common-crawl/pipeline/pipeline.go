@@ -124,9 +124,9 @@ type Config struct {
 	// Default: /var/nutch. Set via NUTCH_VAR_DIR.
 	NutchVarDir string
 
-	// OutlinkExtractorBin is the path to the outlink-extractor binary.
+	// OutlinkExtractorBin is the path to the outlinks-extractor binary.
 	// Runs after each crawl to push external outlinks into Solr.
-	// Default: ~/tools/bin/outlink-extractor. Set via OUTLINK_EXTRACTOR_BIN.
+	// Default: ~/tools/bin/outlinks-extractor. Set via OUTLINK_EXTRACTOR_BIN.
 	// Empty string disables outlink extraction.
 	OutlinkExtractorBin string
 

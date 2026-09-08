@@ -386,7 +386,7 @@ func pipelineConfigFromEnv() (pipeline.Config, error) {
 	}
 	if cfg.OutlinkExtractorBin == "" {
 		if home, err := os.UserHomeDir(); err == nil {
-			cfg.OutlinkExtractorBin = filepath.Join(home, "tools", "bin", "outlink-extractor")
+			cfg.OutlinkExtractorBin = filepath.Join(home, "tools", "bin", "outlinks-extractor")
 		}
 	}
 	if cfg.WARCBaseDir == "" {
