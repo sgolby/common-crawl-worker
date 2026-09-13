@@ -27,15 +27,20 @@
 package main
 
 import (
+	"bufio"
+	"compress/bzip2"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"gosearchtools/common-crawl/jobstore"
+	"gosearchtools/common-crawl/pipeline"
 )
 
 // statusResponse is what GET /status returns. It is deliberately answerable
@@ -93,6 +98,7 @@ func (c *worker) startAPI() *http.Server {
 	mux.HandleFunc("POST /drain", c.auth(c.handleDrain))
 	mux.HandleFunc("POST /resume", c.auth(c.handleResume))
 	mux.HandleFunc("POST /config/reload", c.auth(c.handleConfigReload))
+	mux.HandleFunc("GET /index/search-url", c.auth(c.handleIndexSearchURL))
 
 	srv := &http.Server{
 		Addr:              c.apiAddr,
@@ -280,3 +286,69 @@ func writeJSON(w http.ResponseWriter, v any) {
 }
 
 func pid() int { return os.Getpid() }
+
+// handleIndexSearchURL searches the local CDX bz2 dumps for a URL. It accepts
+// ?url= as a query parameter and returns every CDX record whose url field
+// contains that string, grouped by crawl ID.
+func (c *worker) handleIndexSearchURL(w http.ResponseWriter, r *http.Request) {
+	type hit struct {
+		Crawl string `json:"crawl"`
+		URL   string `json:"url"`
+	}
+
+	rawURL := strings.TrimSpace(r.URL.Query().Get("url"))
+	if rawURL == "" {
+		http.Error(w, `{"error":"url required"}`, http.StatusBadRequest)
+		return
+	}
+
+	host := pipeline.NormalizeToDomain(rawURL)
+	if host == "" {
+		http.Error(w, `{"error":"cannot parse host from url"}`, http.StatusBadRequest)
+		return
+	}
+
+	indexDir := c.cfg.URLDumpBaseDir
+	dirName := pipeline.DirSafeName(host)
+
+	entries, err := os.ReadDir(indexDir)
+	if err != nil {
+		http.Error(w, `{"error":"cannot read index dir"}`, http.StatusInternalServerError)
+		return
+	}
+
+	var hits []hit
+	for _, e := range entries {
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), "CC-MAIN-") {
+			continue
+		}
+		domainDir := filepath.Join(indexDir, e.Name(), dirName)
+		bz2s, err := filepath.Glob(domainDir + "/page-*.jsonl.bz2")
+		if err != nil || len(bz2s) == 0 {
+			continue
+		}
+		crawl := e.Name()
+		for _, bz2path := range bz2s {
+			f, err := os.Open(bz2path)
+			if err != nil {
+				continue
+			}
+			sc := bufio.NewScanner(bzip2.NewReader(f))
+			for sc.Scan() {
+				line := sc.Text()
+				if !strings.Contains(line, rawURL) {
+					continue
+				}
+				var rec struct {
+					URL string `json:"url"`
+				}
+				if err := json.Unmarshal([]byte(line), &rec); err == nil && rec.URL != "" {
+					hits = append(hits, hit{Crawl: crawl, URL: rec.URL})
+				}
+			}
+			f.Close()
+		}
+	}
+
+	writeJSON(w, map[string]any{"results": hits})
+}
