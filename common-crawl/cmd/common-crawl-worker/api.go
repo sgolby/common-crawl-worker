@@ -80,6 +80,10 @@ type statusResponse struct {
 	DiskFull   bool   `json:"disk_full,omitempty"`
 	// DiskStatus is a short summary, e.g. "/ 85% /var 72%".
 	DiskStatus string `json:"disk_status,omitempty"`
+
+	// CpuStatus holds per-core (or grouped) integer percentages, e.g. [12, 45, 8, 91].
+	// Nil/empty until the first sample completes (~200ms after startup).
+	CpuStatus []int `json:"cpu_status,omitempty"`
 }
 
 func (c *worker) startAPI() *http.Server {
@@ -152,6 +156,7 @@ func (c *worker) handleStatus(w http.ResponseWriter, r *http.Request) {
 		PollIntervalSecs:  int64(c.pollInterval / time.Second),
 		DiskFull:          c.diskFull,
 		DiskStatus:        c.diskStatus,
+		CpuStatus:         c.cpuStatus,
 	}
 	if !c.lastDBWrite.IsZero() {
 		resp.LastDBWriteSecs = int64(time.Since(c.lastDBWrite).Seconds())

@@ -170,6 +170,11 @@ type worker struct {
 	diskFull   bool
 	diskStatus string
 
+	// cpuStatus is updated every 5s by runCPUCheck. Per-core (or grouped)
+	// integer percentages; nil until the first sample completes.
+	// Guarded by mu.
+	cpuStatus []int
+
 	// ingestBatchSize is how many segments to download before triggering an
 	// ingest pass. Set via COMMON_CRAWL_INGEST_BATCH_SIZE (default 25).
 	ingestBatchSize int
@@ -237,6 +242,7 @@ func main() {
 	go func() { defer wg.Done(); c.runScreenshotClaimLoop(ctx) }()
 	go func() { defer wg.Done(); c.runHeartbeat(ctx) }()
 	go func() { defer wg.Done(); c.runDiskCheck(ctx) }()
+	go func() { defer wg.Done(); c.runCPUCheck(ctx) }()
 
 	<-ctx.Done()
 	logger.Printf("shutdown requested, finishing current work")
