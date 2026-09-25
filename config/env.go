@@ -4,6 +4,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/joho/godotenv"
 )
@@ -20,4 +21,13 @@ func LoadEnv(envFile string) {
 		_ = godotenv.Load(filepath.Join(home, "tools", ".env"))
 	}
 	_ = godotenv.Load()
+}
+
+// SolrURL returns SOLR_URL (no trailing slash, no /solr suffix), or
+// http://localhost:8983 when unset. Call after LoadEnv.
+func SolrURL() string {
+	if v := strings.TrimRight(os.Getenv("SOLR_URL"), "/"); v != "" {
+		return v
+	}
+	return "http://localhost:8983"
 }
