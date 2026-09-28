@@ -22,8 +22,11 @@ func Open(ctx context.Context, cfg datastore.MySQLConfig) (*sql.DB, error) {
 	dc.Passwd = cfg.Password
 	dc.DBName = cfg.Name
 	dc.ParseTime = true
-	dc.Loc = time.Local
-	dc.Params = map[string]string{"charset": "utf8mb4"}
+	dc.Loc = time.UTC
+	// Force the session timezone to UTC regardless of server or OS TZ setting.
+	// This keeps Go time.Time values and MySQL NOW() on the same clock no matter
+	// what machine the tool runs on or what timezone the MySQL server is configured with.
+	dc.Params = map[string]string{"charset": "utf8mb4", "time_zone": "'+00:00'"}
 
 	db, err := sql.Open("mysql", dc.FormatDSN())
 	if err != nil {
