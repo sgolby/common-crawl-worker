@@ -199,7 +199,7 @@ func main() {
 
 	config.LoadEnv(*envFile)
 
-	logPath := envOr("COMMON_CRAWL_LOG_FILE", "/home/crawler/logs/common-crawl-worker.log")
+	logPath := envOr("COMMON_CRAWL_LOG_FILE", "/var/log/gosearch/common-crawl-worker.log")
 	var out io.Writer = os.Stdout
 	if err := os.MkdirAll(filepath.Dir(logPath), 0755); err != nil {
 		fmt.Fprintf(os.Stderr, "warning: could not create log dir: %v\n", err)
