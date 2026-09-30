@@ -148,10 +148,9 @@ func (c *worker) runProbeClaimLoop(ctx context.Context) {
 }
 
 // probeTypes is the set of lightweight, read-only job types that should never
-// be blocked behind a long-running import. cdx_verify is identical in character
-// to probe: it reads the CDX index and writes to probe_cache, completing in
-// seconds. Putting both here keeps them independent of the import loop.
-var probeTypes = []string{jobstore.TypeProbe, jobstore.TypeCDXVerify}
+// be blocked behind a long-running import. cdx_verify has its own loop
+// (cdxverifyrunner.go) so it cannot hold up probes.
+var probeTypes = []string{jobstore.TypeProbe}
 
 func (c *worker) drainProbeQueue(ctx context.Context) {
 	for {

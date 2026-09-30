@@ -187,6 +187,9 @@ func (c *worker) handlePoll(w http.ResponseWriter, r *http.Request) {
 	c.kick()
 	c.kickNutch()
 	c.kickProbe()
+	c.kickRetopic()
+	c.kickImportURL()
+	c.kickCDXVerify()
 	c.kickScreenshot()
 	writeJSON(w, map[string]any{"ok": true, "woken": true})
 }
@@ -208,9 +211,24 @@ func (c *worker) handleCancel(w http.ResponseWriter, r *http.Request) {
 	cancel := c.cancelCurrent
 	nutchCurrent := c.nutchCurrentJob
 	nutchCancel := c.nutchCancelCurrent
+	retopicCurrent := c.retopicCurrentJob
+	retopicCancel := c.retopicCancelCurrent
+	importURLCurrent := c.importURLCurrentJob
+	importURLCancel := c.importURLCancelCurrent
+	cdxVerifyCurrent := c.cdxVerifyCurrentJob
+	cdxVerifyCancel := c.cdxVerifyCancelCurrent
 	c.mu.Unlock()
 
 	switch {
+	case cdxVerifyCurrent == id && cdxVerifyCancel != nil:
+		cdxVerifyCancel()
+		writeJSON(w, map[string]any{"ok": true, "applied": true, "kind": "common_crawl"})
+	case importURLCurrent == id && importURLCancel != nil:
+		importURLCancel()
+		writeJSON(w, map[string]any{"ok": true, "applied": true, "kind": "common_crawl"})
+	case retopicCurrent == id && retopicCancel != nil:
+		retopicCancel()
+		writeJSON(w, map[string]any{"ok": true, "applied": true, "kind": "common_crawl"})
 	case current == id && cancel != nil:
 		cancel()
 		writeJSON(w, map[string]any{"ok": true, "applied": true, "kind": "common_crawl"})
@@ -271,6 +289,9 @@ func (c *worker) handleConfigReload(w http.ResponseWriter, r *http.Request) {
 	}
 	c.kick()
 	c.kickProbe()
+	c.kickRetopic()
+	c.kickImportURL()
+	c.kickCDXVerify()
 	c.configMu.RLock()
 	caps := c.capabilities
 	enabled := c.enabled

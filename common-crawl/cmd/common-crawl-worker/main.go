@@ -66,7 +66,7 @@ import (
 )
 
 // version is bumped by hand, the same way appVersion in the web application is.
-const version = "v1.00.0014"
+const version = "v1.00.0017"
 
 // Defaults. The poll interval is deliberately long: the control API is the
 // normal way work starts, and this is only the backstop for a missed call.
@@ -135,6 +135,15 @@ type worker struct {
 	// screenshotWake kicks the tool_screenshot_queue claim loop.
 	screenshotWake chan struct{}
 
+	// retopicWake kicks the dedicated retopic claim loop.
+	retopicWake chan struct{}
+
+	// importURLWake kicks the dedicated import_url claim loop.
+	importURLWake chan struct{}
+
+	// cdxVerifyWake kicks the dedicated cdx_verify claim loop.
+	cdxVerifyWake chan struct{}
+
 	// mu guards the fields below, which the API reads while the runner writes.
 	mu           sync.Mutex
 	state        string
@@ -159,6 +168,19 @@ type worker struct {
 	// and does not interfere with the main import loop.
 	probeCurrentJob    uint64
 	probeCancelCurrent context.CancelFunc
+
+	// retopicCancelCurrent stops a running retopic job from the dedicated
+	// retopic loop, tracked separately like the probe loop's.
+	retopicCurrentJob    uint64
+	retopicCancelCurrent context.CancelFunc
+
+	// importURLCancelCurrent stops a running import_url job from its own loop.
+	importURLCurrentJob    uint64
+	importURLCancelCurrent context.CancelFunc
+
+	// cdxVerifyCancelCurrent stops a running cdx_verify job from its own loop.
+	cdxVerifyCurrentJob    uint64
+	cdxVerifyCancelCurrent context.CancelFunc
 
 	// configMu guards capabilities and enabled, which are reloaded at runtime.
 	configMu     sync.RWMutex
@@ -235,8 +257,11 @@ func main() {
 	apiSrv := c.startAPI()
 
 	var wg sync.WaitGroup
-	wg.Add(6)
+	wg.Add(10)
 	go func() { defer wg.Done(); c.runClaimLoop(ctx) }()
+	go func() { defer wg.Done(); c.runCDXVerifyClaimLoop(ctx) }()
+	go func() { defer wg.Done(); c.runImportURLClaimLoop(ctx) }()
+	go func() { defer wg.Done(); c.runRetopicClaimLoop(ctx) }()
 	go func() { defer wg.Done(); c.runNutchClaimLoop(ctx) }()
 	go func() { defer wg.Done(); c.runProbeClaimLoop(ctx) }()
 	go func() { defer wg.Done(); c.runScreenshotClaimLoop(ctx) }()
@@ -318,6 +343,9 @@ func newWorker(logger *log.Logger) (*worker, error) {
 		nutchWake:         make(chan struct{}, 1),
 		probeWake:         make(chan struct{}, 1),
 		screenshotWake:    make(chan struct{}, 1),
+		retopicWake:       make(chan struct{}, 1),
+		importURLWake:     make(chan struct{}, 1),
+		cdxVerifyWake:     make(chan struct{}, 1),
 		state:             jobstore.WorkerStarting,
 		startedAt:         time.Now(),
 		enabled:           true,
@@ -454,7 +482,7 @@ func (c *worker) importAcceptedTypes() []string {
 		capSet[t] = true
 	}
 	out := []string{}
-	for _, t := range []string{jobstore.TypeImport, jobstore.TypeImportURL, jobstore.TypeRetopic} {
+	for _, t := range []string{jobstore.TypeImport} {
 		if capSet[t] {
 			out = append(out, t)
 		}
