@@ -632,9 +632,15 @@ func (c *worker) runRetopicJob(ctx context.Context, job *jobstore.Job, lg pipeli
 		return "", errors.New("no topic supplied for the rewrite")
 	}
 
+	// Admin marks an "and all subdomains" job by queueing the domain as "*.host".
+	host := job.Domain
+	subdomains := strings.HasPrefix(host, "*.")
+	host = strings.TrimPrefix(host, "*.")
+
 	res, err := pipeline.Retopic(ctx, c.cfg, lg, pipeline.RetopicOptions{
-		Host:      job.Domain,
-		URLPrefix: job.URL,
+		Host:       host,
+		Subdomains: subdomains,
+		URLPrefix:  job.URL,
 		NewTopic:  job.Topic,
 		// Only documents that came in unlabelled are rewritten, so a topic set
 		// by hand is never clobbered by a later bulk run.

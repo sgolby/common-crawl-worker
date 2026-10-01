@@ -66,7 +66,7 @@ import (
 )
 
 // version is bumped by hand, the same way appVersion in the web application is.
-const version = "v1.00.0017"
+const version = "v1.00.0018"
 
 // Defaults. The poll interval is deliberately long: the control API is the
 // normal way work starts, and this is only the backstop for a missed call.
