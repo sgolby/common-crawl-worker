@@ -313,9 +313,27 @@ func writeJSON(w http.ResponseWriter, v any) {
 
 func pid() int { return os.Getpid() }
 
-// handleIndexSearchURL searches the local CDX bz2 dumps for a URL. It accepts
-// ?url= as a query parameter and returns every CDX record whose url field
-// contains that string, grouped by crawl ID.
+// urlMatchKey reduces a URL to a comparison key: scheme, "www." prefix,
+// fragment and trailing slash are ignored, host is lowercased.
+func urlMatchKey(u string) string {
+	u = strings.TrimSpace(u)
+	if i := strings.Index(u, "://"); i >= 0 {
+		u = u[i+3:]
+	}
+	if i := strings.Index(u, "#"); i >= 0 {
+		u = u[:i]
+	}
+	host, rest := u, ""
+	if i := strings.IndexAny(u, "/?"); i >= 0 {
+		host, rest = u[:i], u[i:]
+	}
+	host = strings.TrimPrefix(strings.ToLower(host), "www.")
+	return host + strings.TrimSuffix(rest, "/")
+}
+
+// handleIndexSearchURL searches the local CDX bz2 dumps for one exact URL. It
+// accepts ?url= as a query parameter and returns at most one CDX record per
+// crawl archive (scheme, www. and trailing slash are ignored).
 func (c *worker) handleIndexSearchURL(w http.ResponseWriter, r *http.Request) {
 	type hit struct {
 		Crawl string `json:"crawl"`
@@ -343,6 +361,13 @@ func (c *worker) handleIndexSearchURL(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Exact-URL lookup: at most one hit per crawl archive.
+	wantKey := urlMatchKey(rawURL)
+	pathHint := ""
+	if i := strings.Index(wantKey, "/"); i >= 0 {
+		pathHint = wantKey[i:]
+	}
+
 	var hits []hit
 	for _, e := range entries {
 		if !e.IsDir() || !strings.HasPrefix(e.Name(), "CC-MAIN-") {
@@ -359,20 +384,30 @@ func (c *worker) handleIndexSearchURL(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				continue
 			}
+			found := false
 			sc := bufio.NewScanner(bzip2.NewReader(f))
+			sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 			for sc.Scan() {
 				line := sc.Text()
-				if !strings.Contains(line, rawURL) {
+				if pathHint != "" && !strings.Contains(line, pathHint) {
 					continue
 				}
 				var rec struct {
 					URL string `json:"url"`
 				}
-				if err := json.Unmarshal([]byte(line), &rec); err == nil && rec.URL != "" {
+				if err := json.Unmarshal([]byte(line), &rec); err != nil || rec.URL == "" {
+					continue
+				}
+				if urlMatchKey(rec.URL) == wantKey {
 					hits = append(hits, hit{Crawl: crawl, URL: rec.URL})
+					found = true
+					break
 				}
 			}
 			f.Close()
+			if found {
+				break
+			}
 		}
 	}
 
