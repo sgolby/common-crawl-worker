@@ -66,7 +66,7 @@ import (
 )
 
 // version is bumped by hand, the same way appVersion in the web application is.
-const version = "v1.00.0020"
+const version = "v1.00.0029"
 
 // Defaults. The poll interval is deliberately long: the control API is the
 // normal way work starts, and this is only the backstop for a missed call.
@@ -182,6 +182,17 @@ type worker struct {
 	cdxVerifyCurrentJob    uint64
 	cdxVerifyCancelCurrent context.CancelFunc
 
+	// collectionWake kicks the dedicated collection claim loop, and
+	// collectionCancelCurrent stops a running collection from its own loop.
+	collectionWake          chan struct{}
+	collectionCurrentJob    uint64
+	collectionCancelCurrent context.CancelFunc
+
+	// collectionPacingDelay is the pause before the next collection, the
+	// collection loop's own copy of jobPacingDelay. Touched only from
+	// drainCollectionQueue's goroutine, so it needs no lock.
+	collectionPacingDelay time.Duration
+
 	// configMu guards capabilities and enabled, which are reloaded at runtime.
 	configMu     sync.RWMutex
 	capabilities []string // nil = all non-probe types; non-nil = only these types
@@ -253,13 +264,15 @@ func main() {
 		logger.Fatalf("could not register in the worker table: %v", err)
 	}
 	logger.Printf("registered as %s (%s), API on %s", c.workerID, version, c.apiURL)
+	c.applyMemoryLimit()
 
 	apiSrv := c.startAPI()
 
 	var wg sync.WaitGroup
-	wg.Add(10)
+	wg.Add(12)
 	go func() { defer wg.Done(); c.runClaimLoop(ctx) }()
 	go func() { defer wg.Done(); c.runCDXVerifyClaimLoop(ctx) }()
+	go func() { defer wg.Done(); c.runCollectionClaimLoop(ctx) }()
 	go func() { defer wg.Done(); c.runImportURLClaimLoop(ctx) }()
 	go func() { defer wg.Done(); c.runRetopicClaimLoop(ctx) }()
 	go func() { defer wg.Done(); c.runNutchClaimLoop(ctx) }()
@@ -268,6 +281,7 @@ func main() {
 	go func() { defer wg.Done(); c.runHeartbeat(ctx) }()
 	go func() { defer wg.Done(); c.runDiskCheck(ctx) }()
 	go func() { defer wg.Done(); c.runCPUCheck(ctx) }()
+	go func() { defer wg.Done(); c.runMemoryLog(ctx) }()
 
 	<-ctx.Done()
 	logger.Printf("shutdown requested, finishing current work")
@@ -320,6 +334,16 @@ func newWorker(logger *log.Logger) (*worker, error) {
 	}
 
 	jobPacingBase := time.Duration(envInt("COMMON_CRAWL_JOB_PACING_SECONDS", defaultJobPacingSeconds)) * time.Second
+	// In-memory cache of parsed cluster.idx files. 0 turns it off.
+	blockIndexMB := pipeline.DefaultBlockIndexCacheMB
+	if v := strings.TrimSpace(os.Getenv("COMMON_CRAWL_BLOCK_INDEX_CACHE_MB")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			blockIndexMB = n
+		}
+	}
+	pipeline.SetBlockIndexCacheLimitMB(blockIndexMB)
+	logger.Printf("block index cache limit: %d MB", blockIndexMB)
+
 	ingestBatchSize := envInt("COMMON_CRAWL_INGEST_BATCH_SIZE", 25)
 	if ingestBatchSize < 1 {
 		ingestBatchSize = 25
@@ -338,6 +362,8 @@ func newWorker(logger *log.Logger) (*worker, error) {
 		heartbeatInterval: time.Duration(envInt("COMMON_CRAWL_HEARTBEAT_SECONDS", defaultHeartbeatSeconds)) * time.Second,
 		jobPacingBase:     jobPacingBase,
 		jobPacingDelay:    jobPacingBase,
+
+		collectionPacingDelay: jobPacingBase,
 		ingestBatchSize:   ingestBatchSize,
 		wake:              make(chan struct{}, 1),
 		nutchWake:         make(chan struct{}, 1),
@@ -346,6 +372,7 @@ func newWorker(logger *log.Logger) (*worker, error) {
 		retopicWake:       make(chan struct{}, 1),
 		importURLWake:     make(chan struct{}, 1),
 		cdxVerifyWake:     make(chan struct{}, 1),
+		collectionWake:    make(chan struct{}, 1),
 		state:             jobstore.WorkerStarting,
 		startedAt:         time.Now(),
 		enabled:           true,

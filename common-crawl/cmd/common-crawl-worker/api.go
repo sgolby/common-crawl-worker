@@ -190,6 +190,7 @@ func (c *worker) handlePoll(w http.ResponseWriter, r *http.Request) {
 	c.kickRetopic()
 	c.kickImportURL()
 	c.kickCDXVerify()
+	c.kickCollection()
 	c.kickScreenshot()
 	writeJSON(w, map[string]any{"ok": true, "woken": true})
 }

@@ -262,21 +262,21 @@ func ensureClusterIdx(ctx context.Context, cfg Config, lg Logger, crawl, base st
 	return path, nil
 }
 
-// selectBlocks walks the sorted cluster.idx once, collecting every block in
+// selectBlocksScan walks the sorted cluster.idx once, collecting every block in
 // [lo, hi) plus the last block below lo.
 //
 // That preceding block matters: cluster.idx records the key of each block's
 // FIRST record, so the earliest records for a domain usually sit in the tail of
 // the block before the range starts. Its extra records are discarded later by
 // filterBlock.
-// selectBlocks walks the sorted cluster.idx once, collecting every block in
+// selectBlocksScan walks the sorted cluster.idx once, collecting every block in
 // [lo, hi) plus the last block below lo (the straddle block whose tail may
 // contain the domain's earliest records). It also returns inRange: the count
 // of blocks whose start key actually falls within [lo, hi). A result with
 // inRange == 0 means only the straddle block was found — the domain is either
 // absent from the crawl or has so few pages that none start a block of their
 // own; callers that care about "truly present" should check inRange > 0.
-func selectBlocks(path, lo, hi string) (blocks []clusterBlock, inRange int, err error) {
+func selectBlocksScan(path, lo, hi string) (blocks []clusterBlock, inRange int, err error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, 0, err
