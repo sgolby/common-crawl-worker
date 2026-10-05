@@ -103,6 +103,7 @@ func (c *worker) startAPI() *http.Server {
 	mux.HandleFunc("POST /resume", c.auth(c.handleResume))
 	mux.HandleFunc("POST /config/reload", c.auth(c.handleConfigReload))
 	mux.HandleFunc("GET /index/search-url", c.auth(c.handleIndexSearchURL))
+	mux.HandleFunc("GET /index/check-page", c.auth(c.handleIndexCheckPage))
 
 	srv := &http.Server{
 		Addr:              c.apiAddr,
@@ -413,4 +414,38 @@ func (c *worker) handleIndexSearchURL(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, map[string]any{"results": hits})
+}
+
+// checkPageTimeout bounds one check-page call. Each archive costs one or two
+// CDX block fetches from Common Crawl, paced, so a full set takes a while.
+const checkPageTimeout = 3 * time.Minute
+
+// handleIndexCheckPage answers "which archives hold this page" using the same
+// archive set a collection uses (block index on disk, held in the in-memory
+// cache). The response is slower than the other endpoints, so the server's
+// write deadline is extended for this call only.
+func (c *worker) handleIndexCheckPage(w http.ResponseWriter, r *http.Request) {
+	rawURL := strings.TrimSpace(r.URL.Query().Get("url"))
+	if rawURL == "" {
+		http.Error(w, `{"error":"url required"}`, http.StatusBadRequest)
+		return
+	}
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Now().Add(checkPageTimeout + 10*time.Second))
+
+	ctx, cancel := context.WithTimeout(r.Context(), checkPageTimeout)
+	defer cancel()
+
+	all, err := pipeline.CrawlIDs(ctx, c.cfg, nil)
+	if err != nil {
+		http.Error(w, `{"error":"could not list the Common Crawl archives"}`, http.StatusBadGateway)
+		return
+	}
+	onDisk := pipeline.OnDiskCrawls(c.cfg, all)
+	if len(onDisk) == 0 {
+		writeJSON(w, map[string]any{"archives": []pipeline.PageCapture{}, "error": "no archive has a cluster.idx on disk on this worker"})
+		return
+	}
+	chosen := pipeline.SelectCollectionArchives(onDisk, collectionRecentArchives)
+	writeJSON(w, map[string]any{"archives": pipeline.CheckPage(ctx, c.cfg, nil, chosen, rawURL)})
 }

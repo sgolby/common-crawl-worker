@@ -50,7 +50,7 @@ func SeedOutlinks(path string, limit int) (pageURL string, links []string, err e
 	if !ok {
 		return "", nil, fmt.Errorf("the seed capture is not an HTML response")
 	}
-	return targetURL, extractOutlinksLimit(string(htmlBytes), targetURL, limit), nil
+	return targetURL, extractOutlinksWithJSON(string(htmlBytes), targetURL, limit), nil
 }
 
 // OutlinkFilter is the result of FilterOutlinks.
