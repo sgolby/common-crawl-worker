@@ -98,6 +98,28 @@ func readGzAll(path string) ([]byte, error) {
 // warcDate is the WARC-Date header (fetch time); lastModified is the HTTP
 // Last-Modified response header. Both may be empty strings.
 func extractHTMLFromWARCSegment(path string) (targetURL string, htmlBytes []byte, contentType, warcDate, lastModified string, ok bool, err error) {
+	return extractWARCSegment(path, false)
+}
+
+// isFeedContentType reports whether a Content-Type header names an RSS or Atom
+// feed. Feeds served as plain application/xml or text/xml are not matched: that
+// type is shared with sitemaps and every other XML file, and the CDX stage
+// cannot tell them apart.
+func isFeedContentType(contentType string) bool {
+	ct := strings.ToLower(contentType)
+	return strings.Contains(ct, "rss+xml") || strings.Contains(ct, "atom+xml")
+}
+
+// isIngestMime reports whether a CDX mime value is a page type the ingest
+// pipeline can index: HTML, or an RSS or Atom feed.
+func isIngestMime(mime string) bool {
+	return strings.Contains(strings.ToLower(mime), "text/html") || isFeedContentType(mime)
+}
+
+// extractWARCSegment is extractHTMLFromWARCSegment with an option to also accept
+// RSS and Atom feed responses. The returned body is then the feed XML, and the
+// caller tells the two apart with isFeedContentType on contentType.
+func extractWARCSegment(path string, allowFeeds bool) (targetURL string, htmlBytes []byte, contentType, warcDate, lastModified string, ok bool, err error) {
 	raw, err := readGzAll(path)
 	if err != nil {
 		return "", nil, "", "", "", false, err
@@ -143,7 +165,7 @@ func extractHTMLFromWARCSegment(path string) (targetURL string, htmlBytes []byte
 	// Line 0 is the status line; the rest are headers.
 	httpHeaders := parseHeadersBlock(bytes.Join(httpLines[1:], []byte("\n")))
 	ct := httpHeaders["content-type"]
-	if !strings.Contains(strings.ToLower(ct), "text/html") {
+	if !strings.Contains(strings.ToLower(ct), "text/html") && !(allowFeeds && isFeedContentType(ct)) {
 		return "", nil, "", "", "", false, nil
 	}
 	lastModified = httpHeaders["last-modified"]

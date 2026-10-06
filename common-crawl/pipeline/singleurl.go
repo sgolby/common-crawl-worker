@@ -232,7 +232,7 @@ func scanBlocksForSingleURL(ctx context.Context, cfg Config, lg Logger, base str
 		if rec == nil {
 			continue
 		}
-		if rec.status == "200" && strings.Contains(strings.ToLower(rec.mime), "text/html") {
+		if rec.status == "200" && isIngestMime(rec.mime) {
 			return rec, nil
 		}
 		if best == nil || (!best.isUsefulRedirect(wantURL) && rec.isUsefulRedirect(wantURL)) {
@@ -306,7 +306,7 @@ func findExactMatchInBlock(gzData []byte, lo, hi, wantURL string) (*singleURLMat
 			redirect:  redirect,
 		}
 
-		if m.status == "200" && strings.Contains(strings.ToLower(m.mime), "text/html") {
+		if m.status == "200" && isIngestMime(m.mime) {
 			return m, nil
 		}
 		if best == nil || (!best.isUsefulRedirect(wantURL) && m.isUsefulRedirect(wantURL)) {
@@ -364,25 +364,20 @@ func IngestOneSegment(ctx context.Context, cfg Config, lg Logger, path string, o
 		return err
 	}
 
-	targetURL, htmlBytes, _, warcDate, lastMod, ok, err := extractHTMLFromWARCSegment(path)
+	targetURL, htmlBytes, contentType, warcDate, lastMod, ok, err := extractWARCSegment(path, true)
 	if err != nil {
 		return fmt.Errorf("reading %s: %w", path, err)
 	}
 	if !ok {
-		return fmt.Errorf("downloaded capture is not an HTML response")
+		return fmt.Errorf("downloaded capture is not an HTML, RSS or Atom response")
 	}
 
-	title, content := extractTitleAndText(htmlBytes, maxHTMLBytes)
-	if title == "" && content == "" {
+	pf, pfOK := extractPageFields(htmlBytes, targetURL, contentType)
+	if !pfOK {
 		return fmt.Errorf("no extractable title or text in the page")
 	}
-	htmlStr := string(htmlBytes)
-	description := extractMetaDescription(htmlStr)
-	keywords := extractMetaKeywords(htmlStr)
-	outlinks := extractOutlinks(htmlStr, targetURL)
-	lang := detectLanguage(content)
-	tld := extractTLD(targetURL)
-	summary := Summarize(content)
+	title, description, keywords, content := pf.title, pf.description, pf.keywords, pf.content
+	outlinks, lang, tld, summary := pf.outlinks, pf.lang, pf.tld, pf.summary
 
 	topic := opts.Topic
 	if topic == "" {
@@ -393,6 +388,7 @@ func IngestOneSegment(ctx context.Context, cfg Config, lg Logger, path string, o
 	}
 
 	doc := buildSolrDoc(targetURL, title, description, keywords, content, summary, topic, lang, tld, opts.Subcollection, warcDate, lastMod, outlinks, opts.ComputeDigest, opts.Boost)
+	doc.Type = MimeTypeValues(contentType)
 	commitWithin := opts.CommitWithinMs
 	if commitWithin <= 0 {
 		commitWithin = defaultCommitWithinMs

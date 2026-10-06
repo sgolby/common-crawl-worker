@@ -398,7 +398,7 @@ func rangeFetch(ctx context.Context, cfg Config, url string, offset, length int6
 }
 
 // filterBlock decompresses one block and keeps the records inside [lo, hi) with
-// status 200 and an HTML mime type.
+// status 200 and an HTML, RSS or Atom mime type.
 //
 // Each line is CDXJ — "<urlkey> <timestamp> {json}" — not a bare JSON object.
 // That is only true of index.commoncrawl.org's output=json responses, which
@@ -449,7 +449,7 @@ func filterBlock(gzData []byte, lo, hi string) (out [][]byte, rawCount, unparsab
 
 		status, _ := rec["status"].(string)
 		mime, _ := rec["mime"].(string)
-		if status != "200" || mime != "text/html" {
+		if status != "200" || !(mime == "text/html" || isFeedContentType(mime)) {
 			continue
 		}
 
