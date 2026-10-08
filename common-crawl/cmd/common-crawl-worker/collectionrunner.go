@@ -34,10 +34,9 @@ const (
 	collectionRawLinkLimit = 20000
 
 	// collectionChunkSegments is how many segments of one archive are downloaded
-	// and then indexed as one pass. Large enough that neighbouring captures in a
-	// WARC file coalesce into single Range requests, small enough to bound the
-	// disk used and to show progress.
-	collectionChunkSegments = 250
+	// and then indexed as one pass. Matches the domain import's batch size
+	// (COMMON_CRAWL_INGEST_BATCH_SIZE); logs showed 250 coalesced no better.
+	collectionChunkSegments = 25
 
 	// collectionDepthAuto is the depth value for "whole domain if it is small
 	// enough, otherwise the seed page and its outlinks".
@@ -51,8 +50,8 @@ const (
 	// Stop flag.
 	collectionCancelPoll = 3 * time.Second
 
-	// collectionDownloadRounds is how many times a chunk's downloads are tried:
-	// the first pass plus retries of the segments that failed.
+	// collectionDownloadRounds is how many times an archive's segments are tried:
+	// the first pass plus retry passes over the segments that failed.
 	collectionDownloadRounds = 3
 
 	collectionRateLimitAttempts = 3
@@ -786,29 +785,54 @@ func (c *worker) collectionFetchAndIndex(run *collectionRun, targets []collectio
 			return group[i].seg.Offset < group[j].seg.Offset
 		})
 
-		for start := 0; start < len(group); start += collectionChunkSegments {
-			if err := run.checkCancel(); err != nil {
-				return err
+		// A segment that fails to download (an HTTP 503, say) is not retried
+		// in place, which would stall every chunk behind a cooldown wait. It is
+		// deferred and the archive's failures are retried together, after a
+		// single wait, once the rest of the archive is done.
+		pending := group
+		for round := 1; round <= collectionDownloadRounds && len(pending) > 0; round++ {
+			if round > 1 {
+				wait := collectionRetryWait(round)
+				run.logf(pipeline.LevelWarn, "archive %s: %d segment(s) failed, waiting %s for the server and the retry cooldown (round %d of %d)",
+					crawl, len(pending), wait.Round(time.Second), round, collectionDownloadRounds)
+				select {
+				case <-run.ctx.Done():
+					return run.ctx.Err()
+				case <-time.After(wait):
+				}
 			}
-			end := start + collectionChunkSegments
-			if end > len(group) {
-				end = len(group)
-			}
+			lastRound := round == collectionDownloadRounds
 
-			if err := c.collectionChunk(run, lg, crawl, seedHost, resolver, group[start:end], &seedErr); err != nil {
-				return err
+			var deferred []collectionTarget
+			for start := 0; start < len(pending); start += collectionChunkSegments {
+				if err := run.checkCancel(); err != nil {
+					return err
+				}
+				end := start + collectionChunkSegments
+				if end > len(pending) {
+					end = len(pending)
+				}
+
+				missing, err := c.collectionChunk(run, lg, crawl, seedHost, resolver, pending[start:end], lastRound, &seedErr)
+				if err != nil {
+					return err
+				}
+				deferred = append(deferred, missing...)
+				run.flush(true)
 			}
-			run.flush(true)
+			pending = deferred
 		}
 	}
 	return seedErr
 }
 
 // collectionChunk runs one download pass and one ingest pass over chunk, all
-// from the same archive. A non-nil return stops the whole collection; per-URL
-// failures are recorded on their rows and counted.
+// from the same archive. A non-nil error stops the whole collection; per-URL
+// failures are recorded on their rows and counted. Targets whose segment did not
+// download are returned for a later retry pass; on lastRound they are instead
+// recorded as failed and nothing is returned.
 func (c *worker) collectionChunk(run *collectionRun, lg pipeline.Logger, crawl, seedHost string,
-	resolver *pipeline.TopicResolver, chunk []collectionTarget, seedErr *error) error {
+	resolver *pipeline.TopicResolver, chunk []collectionTarget, lastRound bool, seedErr *error) ([]collectionTarget, error) {
 
 	ctx := run.ctx
 	outDir := c.cfg.WARCDir(crawl, seedHost)
@@ -818,59 +842,37 @@ func (c *worker) collectionChunk(run *collectionRun, lg pipeline.Logger, crawl, 
 		segs[i] = t.seg
 	}
 
-	// Download, then retry whatever failed. A page that hit an HTTP error such as
-	// a 503 is not lost: DownloadBatch puts the failed range in a cooldown and
-	// skips it until that passes, so the retry waits it out first.
+	// One download attempt. A page that hit an HTTP error such as a 503 is not
+	// lost: DownloadBatch puts the failed range in a cooldown, and the caller
+	// retries the deferred targets after the archive's other chunks are done.
 	run.logf(pipeline.LevelInfo, "archive %s: downloading %d segment(s)", crawl, len(segs))
-	pending := segs
-	for round := 1; round <= collectionDownloadRounds; round++ {
-		if round > 1 {
-			wait := collectionRetryWait(round)
-			run.logf(pipeline.LevelWarn, "archive %s: %d segment(s) failed, waiting %s for the server and the retry cooldown (round %d of %d)",
-				crawl, len(pending), wait.Round(time.Second), round, collectionDownloadRounds)
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(wait):
-			}
+	err := run.retryRateLimit("download", func() error {
+		_, _, e := pipeline.DownloadBatch(ctx, c.cfg, lg, outDir, segs, nil)
+		return e
+	})
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
-
-		batch := pending
-		err := run.retryRateLimit("download", func() error {
-			_, _, e := pipeline.DownloadBatch(ctx, c.cfg, lg, outDir, batch, nil)
-			return e
-		})
-		if err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			if errors.Is(err, pipeline.ErrDiskFull) || errors.Is(err, pipeline.ErrRateLimited) {
-				return fmt.Errorf("downloading from %s: %w", crawl, err)
-			}
-			// Other download errors leave some segments missing; they are found
-			// by checking the files, retried, and finally recorded per URL.
-			run.logf(pipeline.LevelWarn, "download from %s finished with errors: %v", crawl, err)
+		if errors.Is(err, pipeline.ErrDiskFull) || errors.Is(err, pipeline.ErrRateLimited) {
+			return nil, fmt.Errorf("downloading from %s: %w", crawl, err)
 		}
-
-		var missing []pipeline.Segment
-		for _, s := range batch {
-			path, perr := pipeline.SegmentPath(outDir, s)
-			if perr != nil || !pipeline.SegmentComplete(path, s) {
-				missing = append(missing, s)
-			}
-		}
-		if len(missing) == 0 {
-			break
-		}
-		pending = missing
+		// Other download errors leave some segments missing; they are found
+		// by checking the files below.
+		run.logf(pipeline.LevelWarn, "download from %s finished with errors: %v", crawl, err)
 	}
 
 	// Which files actually arrived.
 	byPath := make(map[string]collectionTarget, len(chunk))
 	var files []string
+	var deferred []collectionTarget
 	for _, t := range chunk {
 		path, perr := pipeline.SegmentPath(outDir, t.seg)
 		if perr != nil || !pipeline.SegmentComplete(path, t.seg) {
+			if !lastRound {
+				deferred = append(deferred, t)
+				continue
+			}
 			run.stats.FetchedFailed++
 			run.markRow(t, jobstore.URLFetchFailed, "segment was not downloaded")
 			if t.isSeed {
@@ -885,7 +887,7 @@ func (c *worker) collectionChunk(run *collectionRun, lg pipeline.Logger, crawl, 
 	// IngestToSolr with no explicit files would index the whole directory, so
 	// never call it empty.
 	if len(files) == 0 {
-		return nil
+		return deferred, nil
 	}
 
 	// A file with no outcome yet when ingest returns is failed with the error.
@@ -928,7 +930,7 @@ func (c *worker) collectionChunk(run *collectionRun, lg pipeline.Logger, crawl, 
 	run.logf(pipeline.LevelInfo, "archive %s: indexing %d page(s)", crawl, len(files))
 	if _, ingErr := pipeline.IngestToSolr(ctx, c.cfg, lg, crawl, seedHost, opts, nil); ingErr != nil {
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return nil, ctx.Err()
 		}
 		run.logf(pipeline.LevelWarn, "indexing from %s stopped: %v", crawl, ingErr)
 		for path, t := range byPath {
@@ -942,5 +944,5 @@ func (c *worker) collectionChunk(run *collectionRun, lg pipeline.Logger, crawl, 
 			}
 		}
 	}
-	return nil
+	return deferred, nil
 }
