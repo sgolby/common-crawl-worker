@@ -66,7 +66,7 @@ import (
 )
 
 // version is bumped by hand, the same way appVersion in the web application is.
-const version = "v1.00.0038"
+const version = "v1.00.0040"
 
 // Defaults. The poll interval is deliberately long: the control API is the
 // normal way work starts, and this is only the backstop for a missed call.
@@ -234,12 +234,25 @@ func main() {
 
 	logPath := envOr("COMMON_CRAWL_LOG_FILE", "/var/log/gosearch/common-crawl-worker.log")
 	var out io.Writer = os.Stdout
-	if err := os.MkdirAll(filepath.Dir(logPath), 0755); err != nil {
-		fmt.Fprintf(os.Stderr, "warning: could not create log dir: %v\n", err)
-	} else if logFile, err := os.OpenFile(logPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644); err != nil {
-		fmt.Fprintf(os.Stderr, "warning: could not open log file %s: %v\n", logPath, err)
-	} else {
+	// Try the configured path first, then ~/logs, so there is always a file log
+	// even when /var/log/gosearch is not writable by this user.
+	logCandidates := []string{logPath}
+	if home, herr := os.UserHomeDir(); herr == nil {
+		logCandidates = append(logCandidates, filepath.Join(home, "logs", "common-crawl-worker.log"))
+	}
+	for _, p := range logCandidates {
+		if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: could not create log dir for %s: %v\n", p, err)
+			continue
+		}
+		logFile, err := os.OpenFile(p, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "warning: could not open log file %s: %v\n", p, err)
+			continue
+		}
 		out = io.MultiWriter(logFile, os.Stdout)
+		fmt.Fprintf(os.Stderr, "logging to %s\n", p)
+		break
 	}
 	logger := log.New(out, "", log.LstdFlags)
 
