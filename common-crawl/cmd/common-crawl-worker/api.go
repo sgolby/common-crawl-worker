@@ -98,6 +98,7 @@ func (c *worker) startAPI() *http.Server {
 
 	mux.HandleFunc("GET /status", c.auth(c.handleStatus))
 	mux.HandleFunc("POST /jobs/poll", c.auth(c.handlePoll))
+	mux.HandleFunc("POST /log", c.auth(c.handleLog))
 	mux.HandleFunc("POST /jobs/{id}/cancel", c.auth(c.handleCancel))
 	mux.HandleFunc("POST /drain", c.auth(c.handleDrain))
 	mux.HandleFunc("POST /resume", c.auth(c.handleResume))
@@ -194,6 +195,19 @@ func (c *worker) handlePoll(w http.ResponseWriter, r *http.Request) {
 	c.kickCollection()
 	c.kickScreenshot()
 	writeJSON(w, map[string]any{"ok": true, "woken": true})
+}
+
+// handleLog writes an Admin-supplied message (query parameter msg) to the
+// worker's log, so Admin events can be found with journalctl.
+func (c *worker) handleLog(w http.ResponseWriter, r *http.Request) {
+	msg := strings.Join(strings.Fields(r.URL.Query().Get("msg")), " ")
+	if len(msg) > 500 {
+		msg = msg[:500]
+	}
+	if msg != "" {
+		c.logger.Printf("admin: %s", msg)
+	}
+	writeJSON(w, map[string]any{"ok": true})
 }
 
 // handleCancel is shared by common_crawl_job and nutch_crawl_job IDs — the
