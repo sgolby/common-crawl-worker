@@ -391,7 +391,7 @@ func IngestOneSegment(ctx context.Context, cfg Config, lg Logger, path string, o
 	doc.Type = MimeTypeValues(contentType)
 	commitWithin := opts.CommitWithinMs
 	if commitWithin <= 0 {
-		commitWithin = defaultCommitWithinMs
+		commitWithin = manualCommitWithinMs
 	}
 	if err := PostDocs(ctx, cfg, lg, []SolrDoc{doc}, commitWithin); err != nil {
 		return err
