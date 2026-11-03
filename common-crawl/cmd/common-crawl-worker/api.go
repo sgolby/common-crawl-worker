@@ -105,6 +105,7 @@ func (c *worker) startAPI() *http.Server {
 	mux.HandleFunc("POST /config/reload", c.auth(c.handleConfigReload))
 	mux.HandleFunc("GET /index/search-url", c.auth(c.handleIndexSearchURL))
 	mux.HandleFunc("GET /index/check-page", c.auth(c.handleIndexCheckPage))
+	mux.HandleFunc("GET /index/archives", c.auth(c.handleIndexArchives))
 
 	srv := &http.Server{
 		Addr:              c.apiAddr,
@@ -460,6 +461,37 @@ func (c *worker) handleIndexCheckPage(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"archives": []pipeline.PageCapture{}, "error": "no archive has a cluster.idx on disk on this worker"})
 		return
 	}
-	chosen := pipeline.SelectCollectionArchives(onDisk, collectionRecentArchives)
+
+	// The admin server splits the work across workers and names the archives
+	// this worker is to check. Only archives held on this disk are kept.
+	var chosen []string
+	if want := strings.TrimSpace(r.URL.Query().Get("archives")); want != "" {
+		held := make(map[string]bool, len(onDisk))
+		for _, id := range onDisk {
+			held[id] = true
+		}
+		for _, id := range strings.Split(want, ",") {
+			if id = strings.TrimSpace(id); held[id] {
+				chosen = append(chosen, id)
+			}
+		}
+	} else {
+		chosen = pipeline.SelectCollectionArchives(onDisk, collectionRecentArchives)
+	}
 	writeJSON(w, map[string]any{"archives": pipeline.CheckPage(ctx, c.cfg, nil, chosen, rawURL)})
+}
+
+// handleIndexArchives reports which archives this worker holds (cluster.idx on
+// disk). The admin server uses it to divide a page check between workers.
+func (c *worker) handleIndexArchives(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+
+	all, err := pipeline.CrawlIDs(ctx, c.cfg, nil)
+	if err != nil {
+		http.Error(w, `{"error":"could not list the Common Crawl archives"}`, http.StatusBadGateway)
+		return
+	}
+	onDisk := pipeline.OnDiskCrawls(c.cfg, all)
+	writeJSON(w, map[string]any{"on_disk": onDisk})
 }
