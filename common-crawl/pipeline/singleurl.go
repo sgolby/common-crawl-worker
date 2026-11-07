@@ -381,7 +381,7 @@ func IngestOneSegment(ctx context.Context, cfg Config, lg Logger, path string, o
 
 	topic := opts.Topic
 	if topic == "" {
-		topic, err = opts.Resolver.Resolve(ctx, lg, targetURL)
+		topic, err = opts.Resolver.ResolveForPage(ctx, lg, targetURL, title, description, summary, keywords, content)
 		if err != nil {
 			return err
 		}

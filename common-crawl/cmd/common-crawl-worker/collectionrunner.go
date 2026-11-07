@@ -506,7 +506,21 @@ func (c *worker) runCollectionJob(run *collectionRun) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		f := pipeline.FilterOutlinks(col.SeedURL, links, col.SameDomainOnly, outlinkCap)
+		// Filter without a cap first. When more links qualify than the cap allows,
+		// the best ones are collected (nav over footer, shallow over deep, junk
+		// last) instead of the first N in page order. The seed's outlinks in Solr
+		// are not touched either way.
+		f := pipeline.FilterOutlinks(col.SeedURL, links, col.SameDomainOnly, 0)
+		if outlinkCap > 0 && len(f.Kept) > outlinkCap {
+			total := len(f.Kept)
+			picked, perr := pipeline.SeedPickedOutlinks(seedPath, outlinkCap)
+			if perr != nil {
+				run.logf(pipeline.LevelWarn, "could not rank the seed's links, using page order: %v", perr)
+			}
+			f.Kept = pipeline.PrioritizeOutlinks(f.Kept, picked, outlinkCap)
+			f.DroppedCap = total - len(f.Kept)
+			run.logf(pipeline.LevelInfo, "ranked the seed's links: %d picked from the page structure, cap %d of %d", len(picked), outlinkCap, total)
+		}
 		run.stats.OutlinksFound = len(links)
 		run.stats.OutlinksKept = len(f.Kept)
 		run.stats.DroppedFilter = f.DroppedFilter

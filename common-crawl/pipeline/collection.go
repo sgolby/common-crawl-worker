@@ -18,6 +18,8 @@ import (
 	"strings"
 
 	"golang.org/x/net/publicsuffix"
+
+	"gosearchtools/shared/outlinkspicker"
 )
 
 // Outcomes a lookup can end in. They match common_crawl_collection_url.outcome.
@@ -51,6 +53,59 @@ func SeedOutlinks(path string, limit int) (pageURL string, links []string, err e
 		return "", nil, fmt.Errorf("the seed capture is not an HTML response")
 	}
 	return targetURL, extractOutlinksWithJSON(string(htmlBytes), targetURL, limit), nil
+}
+
+// SeedPickedOutlinks reads the downloaded seed segment at path and returns up to
+// max of its same-site links, best first (nav over footer, shallow paths over
+// deep, junk dropped). Read-only: the seed's own outlinks in Solr are untouched.
+func SeedPickedOutlinks(path string, max int) ([]string, error) {
+	targetURL, htmlBytes, _, _, _, ok, err := extractHTMLFromWARCSegment(path)
+	if err != nil {
+		return nil, fmt.Errorf("reading %s: %w", path, err)
+	}
+	if !ok {
+		return nil, fmt.Errorf("the seed capture is not an HTML response")
+	}
+	return outlinkspicker.Pick(targetURL, string(htmlBytes), max), nil
+}
+
+// PrioritizeOutlinks returns at most max URLs from all: those in picked first, in
+// picked order, then the rest of all in page order to fill the cap. A picked URL
+// not in all (filtered out by the collection's domain rule) is ignored.
+func PrioritizeOutlinks(all, picked []string, max int) []string {
+	if max <= 0 || len(all) <= max {
+		return all
+	}
+	inAll := make(map[string]string, len(all))
+	for _, l := range all {
+		inAll[normalizeSingleURL(l)] = l
+	}
+	out := make([]string, 0, max)
+	used := make(map[string]bool, max)
+	for _, p := range picked {
+		k := normalizeSingleURL(p)
+		l, ok := inAll[k]
+		if !ok || used[k] {
+			continue
+		}
+		used[k] = true
+		out = append(out, l)
+		if len(out) >= max {
+			return out
+		}
+	}
+	for _, l := range all {
+		k := normalizeSingleURL(l)
+		if used[k] {
+			continue
+		}
+		used[k] = true
+		out = append(out, l)
+		if len(out) >= max {
+			break
+		}
+	}
+	return out
 }
 
 // OutlinkFilter is the result of FilterOutlinks.
