@@ -35,6 +35,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -84,6 +85,13 @@ type statusResponse struct {
 	// CpuStatus holds per-core (or grouped) integer percentages, e.g. [12, 45, 8, 91].
 	// Nil/empty until the first sample completes (~200ms after startup).
 	CpuStatus []int `json:"cpu_status,omitempty"`
+
+	// LoadAvg is the 1-minute load average, to be read against CPUCores.
+	// MemUsedMB is MemTotal minus MemAvailable.
+	LoadAvg    float64 `json:"load_avg,omitempty"`
+	CPUCores   int     `json:"cpu_cores,omitempty"`
+	MemUsedMB  uint64  `json:"mem_used_mb,omitempty"`
+	MemTotalMB uint64  `json:"mem_total_mb,omitempty"`
 }
 
 func (c *worker) startAPI() *http.Server {
@@ -160,6 +168,10 @@ func (c *worker) handleStatus(w http.ResponseWriter, r *http.Request) {
 		DiskFull:          c.diskFull,
 		DiskStatus:        c.diskStatus,
 		CpuStatus:         c.cpuStatus,
+		LoadAvg:           c.loadAvg,
+		CPUCores:          runtime.NumCPU(),
+		MemUsedMB:         c.memUsedMB,
+		MemTotalMB:        c.memTotalMB,
 	}
 	if !c.lastDBWrite.IsZero() {
 		resp.LastDBWriteSecs = int64(time.Since(c.lastDBWrite).Seconds())

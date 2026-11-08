@@ -135,8 +135,53 @@ func cpuStatusString(pcts []int) string {
 	return strings.Join(parts, " ")
 }
 
-// runCPUCheck samples CPU utilisation every cpuCheckInterval and stores the
-// result in w.cpuStatus (guarded by w.mu).
+// readLoadAvg returns the 1-minute load average from /proc/loadavg.
+func readLoadAvg() (float64, error) {
+	data, err := os.ReadFile("/proc/loadavg")
+	if err != nil {
+		return 0, err
+	}
+	fields := strings.Fields(string(data))
+	if len(fields) == 0 {
+		return 0, fmt.Errorf("/proc/loadavg is empty")
+	}
+	return strconv.ParseFloat(fields[0], 64)
+}
+
+// readMemMB returns used and total RAM in MB from /proc/meminfo. Used is
+// MemTotal minus MemAvailable, so reclaimable page cache does not count.
+func readMemMB() (usedMB, totalMB uint64, err error) {
+	f, err := os.Open("/proc/meminfo")
+	if err != nil {
+		return 0, 0, err
+	}
+	defer f.Close()
+
+	var totalKB, availKB uint64
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) < 2 {
+			continue
+		}
+		switch fields[0] {
+		case "MemTotal:":
+			totalKB, _ = strconv.ParseUint(fields[1], 10, 64)
+		case "MemAvailable:":
+			availKB, _ = strconv.ParseUint(fields[1], 10, 64)
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return 0, 0, err
+	}
+	if totalKB == 0 || availKB == 0 || availKB > totalKB {
+		return 0, 0, fmt.Errorf("/proc/meminfo: MemTotal %d kB, MemAvailable %d kB", totalKB, availKB)
+	}
+	return (totalKB - availKB) / 1024, totalKB / 1024, nil
+}
+
+// runCPUCheck samples CPU utilisation, load average and RAM every
+// cpuCheckInterval and stores the results on the worker (guarded by c.mu).
 func (c *worker) runCPUCheck(ctx context.Context) {
 	sample := func() {
 		pcts, err := sampleCPU()
@@ -144,8 +189,22 @@ func (c *worker) runCPUCheck(ctx context.Context) {
 			c.logger.Printf("cpu check: %v", err)
 			return
 		}
+		load, loadErr := readLoadAvg()
+		if loadErr != nil {
+			c.logger.Printf("load check: %v", loadErr)
+		}
+		memUsed, memTotal, memErr := readMemMB()
+		if memErr != nil {
+			c.logger.Printf("memory check: %v", memErr)
+		}
 		c.mu.Lock()
 		c.cpuStatus = pcts
+		if loadErr == nil {
+			c.loadAvg = load
+		}
+		if memErr == nil {
+			c.memUsedMB, c.memTotalMB = memUsed, memTotal
+		}
 		c.mu.Unlock()
 	}
 	sample()

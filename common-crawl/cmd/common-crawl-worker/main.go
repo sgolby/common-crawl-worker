@@ -66,7 +66,7 @@ import (
 )
 
 // version is bumped by hand, the same way appVersion in the web application is.
-const version = "v1.00.0056"
+const version = "v1.00.0057"
 
 // Defaults. The poll interval is deliberately long: the control API is the
 // normal way work starts, and this is only the backstop for a missed call.
@@ -207,6 +207,12 @@ type worker struct {
 	// integer percentages; nil until the first sample completes.
 	// Guarded by mu.
 	cpuStatus []int
+
+	// loadAvg (1-minute) and memUsedMB/memTotalMB are updated with cpuStatus.
+	// Zero until the first sample completes. Guarded by mu.
+	loadAvg    float64
+	memUsedMB  uint64
+	memTotalMB uint64
 
 	// ingestBatchSize is how many segments to download before triggering an
 	// ingest pass. Set via COMMON_CRAWL_INGEST_BATCH_SIZE (default 25).
