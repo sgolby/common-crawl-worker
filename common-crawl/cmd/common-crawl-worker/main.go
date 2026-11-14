@@ -66,7 +66,7 @@ import (
 )
 
 // version is bumped by hand, the same way appVersion in the web application is.
-const version = "v1.00.0059"
+const version = "v1.00.0060"
 
 // Defaults. The poll interval is deliberately long: the control API is the
 // normal way work starts, and this is only the backstop for a missed call.
@@ -197,6 +197,7 @@ type worker struct {
 	configMu     sync.RWMutex
 	capabilities []string // nil = all non-probe types; non-nil = only these types
 	enabled      bool     // false = stop claiming new jobs
+	cpuMaxPct    int      // 0 = no CPU gate; else stop claiming at/above this overall CPU %
 
 	// diskFull and diskStatus are updated every minute by runDiskCheck.
 	// Guarded by mu. diskFull blocks new jobs from being claimed.
@@ -207,6 +208,12 @@ type worker struct {
 	// integer percentages; nil until the first sample completes.
 	// Guarded by mu.
 	cpuStatus []int
+
+	// cpuOverall is the machine-wide CPU % over the last 5s; cpuGated is true
+	// while it is at/above cpuMaxPct (resumes 10 points lower). While gated only
+	// urgent jobs are claimed. Guarded by mu.
+	cpuOverall int
+	cpuGated   bool
 
 	// loadAvg (1-minute) and memUsedMB/memTotalMB are updated with cpuStatus.
 	// Zero until the first sample completes. Guarded by mu.
@@ -408,6 +415,7 @@ func newWorker(logger *log.Logger) (*worker, error) {
 	} else if cfg != nil {
 		c.capabilities = cfg.Capabilities
 		c.enabled = cfg.Enabled
+		c.cpuMaxPct = cfg.CPUMaxPct
 		if cfg.APISecret != "" {
 			c.secret = cfg.APISecret
 		}
@@ -502,9 +510,11 @@ func (c *worker) reloadConfig(ctx context.Context) error {
 	if cfg == nil {
 		c.capabilities = nil
 		c.enabled = true
+		c.cpuMaxPct = 0
 	} else {
 		c.capabilities = cfg.Capabilities
 		c.enabled = cfg.Enabled
+		c.cpuMaxPct = cfg.CPUMaxPct
 		if cfg.APISecret != "" {
 			c.secret = cfg.APISecret
 		}
@@ -584,6 +594,32 @@ func (c *worker) canRunScreenshot() bool {
 	return false
 }
 
+// isCPUGated reports whether the CPU gate is closed (only urgent jobs may be claimed).
+func (c *worker) isCPUGated() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.cpuGated
+}
+
+// updateCPUGate records the overall CPU % and applies the hysteresis: close the
+// gate at/above cpuMaxPct, reopen once it falls 10 points below. cpuMaxPct 0 = off.
+func (c *worker) updateCPUGate(overall int) {
+	c.configMu.RLock()
+	max := c.cpuMaxPct
+	c.configMu.RUnlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.cpuOverall = overall
+	switch {
+	case max <= 0:
+		c.cpuGated = false
+	case overall >= max:
+		c.cpuGated = true
+	case overall < max-10:
+		c.cpuGated = false
+	}
+}
+
 // isEnabled reports whether this worker is allowed to claim new jobs.
 func (c *worker) isEnabled() bool {
 	c.configMu.RLock()
@@ -646,7 +682,7 @@ func (c *worker) drainQueue(ctx context.Context) {
 		}
 
 		accepted := c.importAcceptedTypes()
-		job, err := c.store.ClaimNext(ctx, c.workerID, accepted)
+		job, err := c.store.ClaimNext(ctx, c.workerID, accepted, c.isCPUGated())
 		if err != nil {
 			c.logger.Printf("claim failed: %v", err)
 			_ = c.store.SetWorkerError(ctx, c.workerID, err.Error())

@@ -119,17 +119,19 @@ type WorkerConfig struct {
 	APISecret    string
 	Capabilities []string // nil = all types; non-nil = only claim these types
 	Enabled      bool
+	CPUMaxPct    int // 0 = no CPU gate
 }
 
 // LoadWorkerConfig returns the config row for workerID, or nil if none exists.
 func (s *Store) LoadWorkerConfig(ctx context.Context, workerID string) (*WorkerConfig, error) {
 	var apiSecret, caps sql.NullString
 	var enabled bool
+	var cpuMax int
 	err := s.db.QueryRowContext(ctx, `/* worker */
-		SELECT api_secret, capabilities, enabled
+		SELECT api_secret, capabilities, enabled, cpu_max_pct
 		  FROM common_crawl_worker_config
 		 WHERE worker_id = ?`, workerID).
-		Scan(&apiSecret, &caps, &enabled)
+		Scan(&apiSecret, &caps, &enabled, &cpuMax)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -140,6 +142,7 @@ func (s *Store) LoadWorkerConfig(ctx context.Context, workerID string) (*WorkerC
 		WorkerID:  workerID,
 		APISecret: apiSecret.String,
 		Enabled:   enabled,
+		CPUMaxPct: cpuMax,
 	}
 	if caps.String != "*" {
 		// Non-nil slice (even empty) means restricted. nil means unrestricted.
@@ -153,6 +156,27 @@ func (s *Store) LoadWorkerConfig(ctx context.Context, workerID string) (*WorkerC
 	return cfg, nil
 }
 
+// claimEligibility returns the extra WHERE clause, ORDER BY prefix and args that
+// implement claim_delay_seconds, preferred_worker_id and urgent. Placeholders
+// appear in the order: where args, then order args.
+//
+// urgentOnly (used while the worker's CPU gate is closed) restricts the claim to
+// urgent jobs, which bypass every delay and preference.
+func claimEligibility(workerID string, urgentOnly bool) (where, order string, whereArgs, orderArgs []any) {
+	if urgentOnly {
+		return " AND urgent = 1", "urgent DESC,", nil, nil
+	}
+	const age = "TIMESTAMPDIFF(SECOND, GREATEST(create_time, COALESCE(recollection_time, create_time)), NOW())"
+	const delay = "COALESCE((SELECT claim_delay_seconds FROM common_crawl_worker_config WHERE worker_id = ?), 0)"
+	// preferred_grace_seconds: extra wait for a worker that is NOT the job's preferred worker.
+	const grace = "COALESCE((SELECT preferred_grace_seconds FROM common_crawl_worker_config WHERE worker_id = ?), 600)"
+	where = ` AND (urgent = 1 OR (` + age + ` >= ` + delay + `
+	           AND (preferred_worker_id IS NULL OR preferred_worker_id = ?
+	                OR ` + age + ` >= ` + delay + ` + ` + grace + `)))`
+	order = "urgent DESC, (preferred_worker_id = ?) DESC,"
+	return where, order, []any{workerID, workerID, workerID, workerID}, []any{workerID}
+}
+
 // ClaimNext takes the highest-priority queued job and marks it running.
 //
 // FOR UPDATE SKIP LOCKED is what makes several workers safe against each
@@ -162,7 +186,7 @@ func (s *Store) LoadWorkerConfig(ctx context.Context, workerID string) (*WorkerC
 // acceptedTypes restricts which job_type values are claimed. When nil, all
 // non-probe types are eligible (preserving the original behaviour). When
 // non-nil and empty, nothing is claimed and nil is returned immediately.
-func (s *Store) ClaimNext(ctx context.Context, workerID string, acceptedTypes []string) (*Job, error) {
+func (s *Store) ClaimNext(ctx context.Context, workerID string, acceptedTypes []string, urgentOnly bool) (*Job, error) {
 	if acceptedTypes != nil && len(acceptedTypes) == 0 {
 		return nil, nil
 	}
@@ -184,6 +208,7 @@ func (s *Store) ClaimNext(ctx context.Context, workerID string, acceptedTypes []
 	// multi-hour download in this loop.
 	var q string
 	var qArgs []any
+	elWhere, elOrder, elWhereArgs, elOrderArgs := claimEligibility(workerID, urgentOnly)
 	// The COALESCE guard allows workers with no config row (enabled IS NULL)
 	// to claim freely; only an explicit enabled=0 blocks them.
 	if acceptedTypes == nil {
@@ -192,11 +217,14 @@ func (s *Store) ClaimNext(ctx context.Context, workerID string, acceptedTypes []
 		  FROM common_crawl_job
 		 WHERE state = 'queued' AND job_type NOT IN ('probe', 'cdx_verify', 'retopic', 'import_url')
 		   AND (recollection_time IS NULL OR recollection_time <= NOW())
-		   AND COALESCE((SELECT enabled FROM common_crawl_worker_config WHERE worker_id = ?), 1) != 0
-		 ORDER BY priority DESC, id
+		   AND COALESCE((SELECT enabled FROM common_crawl_worker_config WHERE worker_id = ?), 1) != 0` +
+			elWhere + `
+		 ORDER BY ` + elOrder + ` priority DESC, id
 		 LIMIT 1
 		 FOR UPDATE SKIP LOCKED`
 		qArgs = append(qArgs, workerID)
+		qArgs = append(qArgs, elWhereArgs...)
+		qArgs = append(qArgs, elOrderArgs...)
 	} else {
 		ph := strings.Repeat("?,", len(acceptedTypes))
 		q = `/* worker-poll */
@@ -204,14 +232,17 @@ func (s *Store) ClaimNext(ctx context.Context, workerID string, acceptedTypes []
 		  FROM common_crawl_job
 		 WHERE state = 'queued' AND job_type IN (` + ph[:len(ph)-1] + `)
 		   AND (recollection_time IS NULL OR recollection_time <= NOW())
-		   AND COALESCE((SELECT enabled FROM common_crawl_worker_config WHERE worker_id = ?), 1) != 0
-		 ORDER BY priority DESC, id
+		   AND COALESCE((SELECT enabled FROM common_crawl_worker_config WHERE worker_id = ?), 1) != 0` +
+			elWhere + `
+		 ORDER BY ` + elOrder + ` priority DESC, id
 		 LIMIT 1
 		 FOR UPDATE SKIP LOCKED`
 		for _, t := range acceptedTypes {
 			qArgs = append(qArgs, t)
 		}
 		qArgs = append(qArgs, workerID)
+		qArgs = append(qArgs, elWhereArgs...)
+		qArgs = append(qArgs, elOrderArgs...)
 	}
 
 	err = tx.QueryRowContext(ctx, q, qArgs...).
@@ -252,7 +283,7 @@ func (s *Store) ClaimNext(ctx context.Context, workerID string, acceptedTypes []
 // ClaimNextOfType is like ClaimNext but restricted to a single job_type.
 // Used by dedicated loops (e.g. the probe loop) so they never block on jobs
 // of other types.
-func (s *Store) ClaimNextOfType(ctx context.Context, workerID, jobType string) (*Job, error) {
+func (s *Store) ClaimNextOfType(ctx context.Context, workerID, jobType string, urgentOnly bool) (*Job, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, fmt.Errorf("claim: begin: %w", err)
@@ -263,15 +294,19 @@ func (s *Store) ClaimNextOfType(ctx context.Context, workerID, jobType string) (
 	var stage, jobURL, crawlID, topic, requestedBy sql.NullString
 	var maxSegments sql.NullInt64
 
+	elWhere, elOrder, elWhereArgs, elOrderArgs := claimEligibility(workerID, urgentOnly)
+	typedArgs := append([]any{jobType, workerID}, elWhereArgs...)
+	typedArgs = append(typedArgs, elOrderArgs...)
 	err = tx.QueryRowContext(ctx, `/* worker-poll */
 		SELECT id, job_type, stage, domain, url, crawl_id, topic, max_segments, priority, requested_by
 		  FROM common_crawl_job
 		 WHERE state = 'queued' AND job_type = ?
 		   AND (recollection_time IS NULL OR recollection_time <= NOW())
-		   AND COALESCE((SELECT enabled FROM common_crawl_worker_config WHERE worker_id = ?), 1) != 0
-		 ORDER BY priority DESC, id
+		   AND COALESCE((SELECT enabled FROM common_crawl_worker_config WHERE worker_id = ?), 1) != 0`+
+		elWhere+`
+		 ORDER BY `+elOrder+` priority DESC, id
 		 LIMIT 1
-		 FOR UPDATE SKIP LOCKED`, jobType, workerID).
+		 FOR UPDATE SKIP LOCKED`, typedArgs...).
 		Scan(&j.ID, &j.JobType, &stage, &j.Domain, &jobURL, &crawlID, &topic, &maxSegments, &j.Priority, &requestedBy)
 
 	if err == sql.ErrNoRows {

@@ -43,7 +43,7 @@ func (c *worker) drainCDXVerifyQueue(ctx context.Context) {
 			return
 		}
 
-		job, err := c.store.ClaimNextOfType(ctx, c.workerID, jobstore.TypeCDXVerify)
+		job, err := c.store.ClaimNextOfType(ctx, c.workerID, jobstore.TypeCDXVerify, c.isCPUGated())
 		if err != nil {
 			c.logger.Printf("cdx_verify claim failed: %v", err)
 			return

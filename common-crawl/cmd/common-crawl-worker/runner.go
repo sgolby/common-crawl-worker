@@ -161,7 +161,7 @@ func (c *worker) drainProbeQueue(ctx context.Context) {
 			return
 		}
 
-		job, err := c.store.ClaimNext(ctx, c.workerID, probeTypes)
+		job, err := c.store.ClaimNext(ctx, c.workerID, probeTypes, false)
 		if err != nil {
 			c.logger.Printf("probe claim failed: %v", err)
 			return

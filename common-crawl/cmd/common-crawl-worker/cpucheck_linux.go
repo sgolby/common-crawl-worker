@@ -1,11 +1,13 @@
 //go:build linux
 
-// cpucheck_linux.go — per-core CPU utilisation sampler for the worker status.
+// cpucheck_linux.go - per-core CPU utilisation sampler for the worker status.
 //
-// Reads /proc/stat twice with a short gap and converts the delta into integer
+// Reads /proc/stat every cpuCheckInterval and converts the delta since the
+// previous reading (a 5s average, not a short snapshot) into integer
 // percentages.  If the machine has more than 4 logical CPUs the per-core
 // values are condensed into at most 4 evenly-sized groups (averaged), so the
-// status line stays readable regardless of core count.
+// status line stays readable regardless of core count.  The machine-wide
+// figure feeds the claim gate (see updateCPUGate in main.go).
 package main
 
 import (
@@ -34,16 +36,15 @@ func (s cpuSample) busy() uint64 {
 	return s.user + s.nice + s.system + s.irq + s.softirq + s.steal
 }
 
-// readCPUSamples reads all "cpuN" lines from /proc/stat (skipping the "cpu"
-// aggregate line) and returns one sample per logical CPU.
-func readCPUSamples() ([]cpuSample, error) {
+// readCPUSamples reads /proc/stat and returns the aggregate "cpu" line plus
+// one sample per logical CPU.
+func readCPUSamples() (agg cpuSample, cores []cpuSample, err error) {
 	f, err := os.Open("/proc/stat")
 	if err != nil {
-		return nil, err
+		return agg, nil, err
 	}
 	defer f.Close()
 
-	var samples []cpuSample
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		line := sc.Text()
@@ -51,18 +52,14 @@ func readCPUSamples() ([]cpuSample, error) {
 			break
 		}
 		fields := strings.Fields(line)
-		// "cpu " (aggregate) vs "cpu0 " (per-core)
-		if fields[0] == "cpu" {
-			continue
-		}
-		if len(fields) < 8 {
+		if len(fields) < 9 {
 			continue
 		}
 		parse := func(i int) uint64 {
 			v, _ := strconv.ParseUint(fields[i], 10, 64)
 			return v
 		}
-		samples = append(samples, cpuSample{
+		s := cpuSample{
 			user:    parse(1),
 			nice:    parse(2),
 			system:  parse(3),
@@ -71,45 +68,63 @@ func readCPUSamples() ([]cpuSample, error) {
 			irq:     parse(6),
 			softirq: parse(7),
 			steal:   parse(8),
-		})
-	}
-	return samples, sc.Err()
-}
-
-// sampleCPU takes two /proc/stat readings separated by cpuSampleGap and
-// returns per-core integer percentages (0-100).
-func sampleCPU() ([]int, error) {
-	before, err := readCPUSamples()
-	if err != nil || len(before) == 0 {
-		return nil, err
-	}
-	time.Sleep(cpuSampleGap)
-	after, err := readCPUSamples()
-	if err != nil {
-		return nil, err
-	}
-	n := len(before)
-	if len(after) < n {
-		n = len(after)
-	}
-
-	perCore := make([]int, n)
-	for i := 0; i < n; i++ {
-		totalDelta := after[i].total() - before[i].total()
-		busyDelta := after[i].busy() - before[i].busy()
-		if totalDelta == 0 {
-			perCore[i] = 0
+		}
+		if fields[0] == "cpu" {
+			agg = s
 		} else {
-			perCore[i] = int(busyDelta * 100 / totalDelta)
+			cores = append(cores, s)
 		}
 	}
+	return agg, cores, sc.Err()
+}
+
+func samplePct(before, after cpuSample) int {
+	totalDelta := after.total() - before.total()
+	if totalDelta == 0 {
+		return 0
+	}
+	return int((after.busy() - before.busy()) * 100 / totalDelta)
+}
+
+// cpuSampler keeps the previous /proc/stat reading so each result is the
+// average over the whole interval since the last call.
+type cpuSampler struct {
+	prevAgg   cpuSample
+	prevCores []cpuSample
+	have      bool
+}
+
+// sample returns per-core percentages (condensed to at most cpuMaxBars groups)
+// and the overall machine percentage, averaged since the previous call. The
+// first call takes a short baseline gap.
+func (s *cpuSampler) sample() (groups []int, overall int, err error) {
+	if !s.have {
+		s.prevAgg, s.prevCores, err = readCPUSamples()
+		if err != nil || len(s.prevCores) == 0 {
+			return nil, 0, err
+		}
+		s.have = true
+		time.Sleep(cpuSampleGap)
+	}
+	agg, cores, err := readCPUSamples()
+	if err != nil {
+		return nil, 0, err
+	}
+	n := len(s.prevCores)
+	if len(cores) < n {
+		n = len(cores)
+	}
+	perCore := make([]int, n)
+	for i := 0; i < n; i++ {
+		perCore[i] = samplePct(s.prevCores[i], cores[i])
+	}
+	overall = samplePct(s.prevAgg, agg)
+	s.prevAgg, s.prevCores = agg, cores
 
 	if n <= cpuMaxBars {
-		return perCore, nil
+		return perCore, overall, nil
 	}
-
-	// Condense into cpuMaxBars groups by averaging.
-	groups := make([]int, cpuMaxBars)
+	groups = make([]int, cpuMaxBars)
 	for g := 0; g < cpuMaxBars; g++ {
 		start := g * n / cpuMaxBars
 		end := (g + 1) * n / cpuMaxBars
@@ -119,7 +134,7 @@ func sampleCPU() ([]int, error) {
 		}
 		groups[g] = sum / (end - start)
 	}
-	return groups, nil
+	return groups, overall, nil
 }
 
 // cpuStatusString converts a slice of per-core (or grouped) percentages into
@@ -183,8 +198,9 @@ func readMemMB() (usedMB, totalMB uint64, err error) {
 // runCPUCheck samples CPU utilisation, load average and RAM every
 // cpuCheckInterval and stores the results on the worker (guarded by c.mu).
 func (c *worker) runCPUCheck(ctx context.Context) {
+	var sampler cpuSampler
 	sample := func() {
-		pcts, err := sampleCPU()
+		pcts, overall, err := sampler.sample()
 		if err != nil {
 			c.logger.Printf("cpu check: %v", err)
 			return
@@ -206,6 +222,7 @@ func (c *worker) runCPUCheck(ctx context.Context) {
 			c.memUsedMB, c.memTotalMB = memUsed, memTotal
 		}
 		c.mu.Unlock()
+		c.updateCPUGate(overall)
 	}
 	sample()
 

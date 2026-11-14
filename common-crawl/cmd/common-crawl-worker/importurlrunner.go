@@ -49,7 +49,7 @@ func (c *worker) drainImportURLQueue(ctx context.Context) {
 			return
 		}
 
-		job, err := c.store.ClaimNextOfType(ctx, c.workerID, jobstore.TypeImportURL)
+		job, err := c.store.ClaimNextOfType(ctx, c.workerID, jobstore.TypeImportURL, c.isCPUGated())
 		if err != nil {
 			c.logger.Printf("import_url claim failed: %v", err)
 			return
