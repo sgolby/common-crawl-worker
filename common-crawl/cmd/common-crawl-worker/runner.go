@@ -637,6 +637,27 @@ func (c *worker) runRetopicJob(ctx context.Context, job *jobstore.Job, lg pipeli
 	subdomains := strings.HasPrefix(host, "*.")
 	host = strings.TrimPrefix(host, "*.")
 
+	// Topic "auto" = re-topic each page: read every Solr document under the
+	// target, classify its own text, apply the multi-topic domain rules.
+	if job.Topic == pipeline.ReclassifyTopic {
+		if c.db == nil {
+			return "", errors.New("re-topic each page needs the database (classifier, multi-topic domains)")
+		}
+		res, err := pipeline.Reclassify(ctx, c.cfg, lg, c.db, pipeline.ReclassifyOptions{
+			Host:       host,
+			Subdomains: subdomains,
+			URLPrefix:  job.URL,
+		}, c.progressWriter(ctx, job.ID))
+		changed := res.Changed
+		_ = c.store.UpdateCounters(ctx, job.ID, jobstore.Counters{DocsIndexed: &changed})
+		c.noteDBWrite()
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("%s: %d page(s) classified, %d changed (%d from partition/backup), %d unchanged, %d unsure, %d partition(s) learned",
+			job.Domain, res.Matched, res.Changed, res.Fallback, res.Unchanged, res.Unsure, res.Learned), nil
+	}
+
 	res, err := pipeline.Retopic(ctx, c.cfg, lg, pipeline.RetopicOptions{
 		Host:       host,
 		Subdomains: subdomains,
