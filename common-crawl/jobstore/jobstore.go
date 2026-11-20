@@ -156,11 +156,16 @@ func (s *Store) LoadWorkerConfig(ctx context.Context, workerID string) (*WorkerC
 	return cfg, nil
 }
 
+// probeGraceSeconds is how long a probe waits for its preferred worker before
+// any other capable worker may claim it.
+const probeGraceSeconds = "15"
+
 // claimEligibility returns the extra WHERE clause, ORDER BY prefix and args that
 // implement claim_delay_seconds, preferred_worker_id and urgent. Placeholders
 // appear in the order: where args, then order args.
 //
-// Probe jobs are a quick local check and always bypass the claim delay and preference.
+// Probe jobs bypass the claim delay. They honour preferred_worker_id for only
+// probeGraceSeconds, then any capable worker may take them (redundancy).
 //
 // urgentOnly (used while the worker's CPU gate is closed) restricts the claim to
 // urgent jobs, which bypass every delay and preference.
@@ -172,11 +177,16 @@ func claimEligibility(workerID string, urgentOnly bool) (where, order string, wh
 	const delay = "COALESCE((SELECT claim_delay_seconds FROM common_crawl_worker_config WHERE worker_id = ?), 0)"
 	// preferred_grace_seconds: extra wait for a worker that is NOT the job's preferred worker.
 	const grace = "COALESCE((SELECT preferred_grace_seconds FROM common_crawl_worker_config WHERE worker_id = ?), 600)"
-	where = ` AND (urgent = 1 OR job_type = 'probe' OR (` + age + ` >= ` + delay + `
+	// A probe skips the claim delay. Its preferred worker takes it at once; any other
+	// worker only after probeGraceSeconds, so a down preferred worker never strands it.
+	where = ` AND (urgent = 1
+	           OR (job_type = 'probe' AND (preferred_worker_id IS NULL OR preferred_worker_id = ?
+	                OR ` + age + ` >= ` + probeGraceSeconds + `))
+	           OR (` + age + ` >= ` + delay + `
 	           AND (preferred_worker_id IS NULL OR preferred_worker_id = ?
 	                OR ` + age + ` >= ` + delay + ` + ` + grace + `)))`
 	order = "urgent DESC, (preferred_worker_id = ?) DESC,"
-	return where, order, []any{workerID, workerID, workerID, workerID}, []any{workerID}
+	return where, order, []any{workerID, workerID, workerID, workerID, workerID}, []any{workerID}
 }
 
 // ClaimNext takes the highest-priority queued job and marks it running.
