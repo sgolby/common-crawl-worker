@@ -232,7 +232,7 @@ func scanBlocksForSingleURL(ctx context.Context, cfg Config, lg Logger, base str
 		if rec == nil {
 			continue
 		}
-		if rec.status == "200" && isIngestMime(rec.mime) {
+		if rec.status == "200" && isPageMime(rec.mime) {
 			return rec, nil
 		}
 		if best == nil || (!best.isUsefulRedirect(wantURL) && rec.isUsefulRedirect(wantURL)) {
@@ -306,7 +306,7 @@ func findExactMatchInBlock(gzData []byte, lo, hi, wantURL string) (*singleURLMat
 			redirect:  redirect,
 		}
 
-		if m.status == "200" && isIngestMime(m.mime) {
+		if m.status == "200" && isPageMime(m.mime) {
 			return m, nil
 		}
 		if best == nil || (!best.isUsefulRedirect(wantURL) && m.isUsefulRedirect(wantURL)) {
@@ -317,7 +317,7 @@ func findExactMatchInBlock(gzData []byte, lo, hi, wantURL string) (*singleURLMat
 }
 
 // ---------------------------------------------------------------------------
-// DownloadOneSegment and IngestOneSegment — unchanged from original
+// DownloadOneSegment
 // ---------------------------------------------------------------------------
 
 // DownloadOneSegment fetches a single WARC segment into
@@ -352,51 +352,4 @@ func DownloadOneSegment(ctx context.Context, cfg Config, lg Logger, crawl, host 
 		return "", err
 	}
 	return outPath, nil
-}
-
-// IngestOneSegment extracts and indexes the single downloaded page at path.
-// opts.Topic set wins outright; otherwise opts.Resolver must be supplied.
-func IngestOneSegment(ctx context.Context, cfg Config, lg Logger, path string, opts IngestOptions) error {
-	if opts.Topic == "" && opts.Resolver == nil {
-		return fmt.Errorf("no topic supplied and no topic resolver available")
-	}
-	if err := SolrPreflight(ctx, cfg); err != nil {
-		return err
-	}
-
-	targetURL, htmlBytes, contentType, warcDate, lastMod, ok, err := extractWARCSegment(path, true)
-	if err != nil {
-		return fmt.Errorf("reading %s: %w", path, err)
-	}
-	if !ok {
-		return fmt.Errorf("downloaded capture is not an HTML, RSS or Atom response")
-	}
-
-	pf, pfOK := extractPageFields(htmlBytes, targetURL, contentType)
-	if !pfOK {
-		return fmt.Errorf("no extractable title or text in the page")
-	}
-	title, description, keywords, content := pf.title, pf.description, pf.keywords, pf.content
-	outlinks, lang, tld, summary := pf.outlinks, pf.lang, pf.tld, pf.summary
-
-	topic := opts.Topic
-	if topic == "" {
-		topic, err = opts.Resolver.ResolveForPage(ctx, lg, targetURL, title, description, summary, keywords, content)
-		if err != nil {
-			return err
-		}
-	}
-
-	doc := buildSolrDoc(targetURL, title, description, keywords, content, summary, topic, lang, tld, opts.Subcollection, warcDate, lastMod, outlinks, opts.ComputeDigest, opts.Boost)
-	doc.Type = MimeTypeValues(contentType)
-	commitWithin := opts.CommitWithinMs
-	if commitWithin <= 0 {
-		commitWithin = manualCommitWithinMs
-	}
-	if err := PostDocs(ctx, cfg, lg, []SolrDoc{doc}, commitWithin); err != nil {
-		return err
-	}
-
-	logf(lg, LevelInfo, StageIngest, "indexed %s (topic: %s)", targetURL, topic)
-	return nil
 }

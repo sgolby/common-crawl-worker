@@ -893,7 +893,7 @@ func CountAlreadyDownloaded(segs []Segment, outDir string) int {
 // LoadExistingSet reads all filenames in outDir into a set for O(1) lookup.
 // Used by the import worker to detect already-downloaded files without
 // per-segment stat calls. Call once at startup; pass the result to
-// BatchAllPresent on each batch to skip re-downloading and re-ingesting.
+// BatchAllPresent on each batch to skip re-downloading.
 func LoadExistingSet(outDir string) (map[string]struct{}, error) {
 	entries, err := os.ReadDir(outDir)
 	if os.IsNotExist(err) {
@@ -913,7 +913,7 @@ func LoadExistingSet(outDir string) (map[string]struct{}, error) {
 
 // BatchAllPresent reports whether every segment in segs already has its
 // output file in the existing set (loaded by LoadExistingSet). When true
-// the caller can skip both download and ingest for this batch.
+// the caller can skip the download for this batch.
 func BatchAllPresent(segs []Segment, outDir string, existing map[string]struct{}) bool {
 	for _, seg := range segs {
 		path, err := segmentOutputPath(outDir, seg)
@@ -931,8 +931,8 @@ func BatchAllPresent(segs []Segment, outDir string, existing map[string]struct{}
 // segment list from disk or scanning the output directory. The caller owns
 // the segment list and passes the specific slice to fetch. Returns the output
 // paths of all segments now on disk for the given slice (already-present files
-// and newly downloaded ones), so the caller can pass them directly to ingest
-// without a directory glob.
+// and newly downloaded ones), so the caller does not need a
+// directory glob.
 //
 // segs must be sorted by Filename then Offset (BuildWARCList guarantees this).
 func DownloadBatch(ctx context.Context, cfg Config, lg Logger, outDir string, segs []Segment, onProgress ProgressFunc) (DownloadResult, []string, error) {

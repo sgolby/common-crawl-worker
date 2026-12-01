@@ -23,7 +23,6 @@
 --   outlink_extract extract outlinks, apply same-domain filter and cap
 --   resolve         per-URL index lookups across archives
 --   fetch           fetch the chosen WARC byte ranges (one task per archive)
---   import          write documents to Solr
 --
 -- Counters are the pass/fail stats shown on the Admin list line.
 --   outlinks_found      all outlinks extracted from the seed page
@@ -36,14 +35,14 @@
 --   skipped_gone        newest capture was 404 or 410
 --   skipped_duplicate   same digest already collected earlier
 --   fetched_ok / fetched_failed   WARC range fetch results
---   docs_indexed / docs_failed    Solr import results
+--   docs_indexed / docs_failed    unused, always 0
 
 CREATE TABLE IF NOT EXISTS common_crawl_collection (
     id                  BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
     batch_id            VARCHAR(40) NULL,
     state               ENUM('queued','running','done','failed','cancelling','cancelled')
                             NOT NULL DEFAULT 'queued',
-    stage               ENUM('seed_lookup','seed_fetch','outlink_extract','resolve','fetch','import') NULL,
+    stage               ENUM('seed_lookup','seed_fetch','outlink_extract','resolve','fetch') NULL,
 
     seed_url            VARCHAR(2048) NOT NULL,
     seed_url_hash       CHAR(64) NOT NULL,

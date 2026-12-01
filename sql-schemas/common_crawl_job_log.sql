@@ -18,7 +18,7 @@ CREATE TABLE IF NOT EXISTS common_crawl_job_log (
     level           ENUM('debug','info','warn','error') NOT NULL DEFAULT 'info',
 
     -- Stage the message was emitted from; matches common_crawl_job.stage.
-    stage           ENUM('probe','cdx_list','warc_list','download','ingest','retopic','not_present','zero_pages','partial') NULL,
+    stage           ENUM('probe','cdx_list','warc_list','download','not_present','zero_pages','partial','disk_full') NULL,
 
     -- One line. Long payloads (raw JSON, response bodies) must be truncated
     -- by the writer before insert.

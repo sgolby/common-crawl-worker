@@ -37,7 +37,6 @@ const (
 	TypeProbe      = "probe"
 	TypeImport     = "import"
 	TypeImportURL  = "import_url"
-	TypeRetopic    = "retopic"
 	TypeCDXVerify  = "cdx_verify" // probe + CDX listing only; no WARC download
 )
 
@@ -227,7 +226,7 @@ func (s *Store) ClaimNext(ctx context.Context, workerID string, acceptedTypes []
 		q = `/* worker-poll */
 		SELECT id, job_type, stage, domain, url, crawl_id, topic, max_segments, priority, requested_by
 		  FROM common_crawl_job
-		 WHERE state = 'queued' AND job_type NOT IN ('probe', 'cdx_verify', 'retopic', 'import_url')
+		 WHERE state = 'queued' AND job_type NOT IN ('probe', 'cdx_verify', 'import_url')
 		   AND (recollection_time IS NULL OR recollection_time <= NOW())
 		   AND COALESCE((SELECT enabled FROM common_crawl_worker_config WHERE worker_id = ?), 1) != 0` +
 			elWhere + `

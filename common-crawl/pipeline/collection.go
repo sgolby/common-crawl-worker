@@ -18,8 +18,6 @@ import (
 	"strings"
 
 	"golang.org/x/net/publicsuffix"
-
-	"gosearchtools/shared/outlinkspicker"
 )
 
 // Outcomes a lookup can end in. They match common_crawl_collection_url.outcome.
@@ -52,21 +50,7 @@ func SeedOutlinks(path string, limit int) (pageURL string, links []string, err e
 	if !ok {
 		return "", nil, fmt.Errorf("the seed capture is not an HTML response")
 	}
-	return targetURL, extractOutlinksWithJSON(string(htmlBytes), targetURL, limit), nil
-}
-
-// SeedPickedOutlinks reads the downloaded seed segment at path and returns up to
-// max of its same-site links, best first (nav over footer, shallow paths over
-// deep, junk dropped). Read-only: the seed's own outlinks in Solr are untouched.
-func SeedPickedOutlinks(path string, max int) ([]string, error) {
-	targetURL, htmlBytes, _, _, _, ok, err := extractHTMLFromWARCSegment(path)
-	if err != nil {
-		return nil, fmt.Errorf("reading %s: %w", path, err)
-	}
-	if !ok {
-		return nil, fmt.Errorf("the seed capture is not an HTML response")
-	}
-	return outlinkspicker.Pick(targetURL, string(htmlBytes), max), nil
+	return targetURL, extractOutlinks(string(htmlBytes), targetURL, limit), nil
 }
 
 // PrioritizeOutlinks returns at most max URLs from all: those in picked first, in

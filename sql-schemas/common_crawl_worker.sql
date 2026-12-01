@@ -43,11 +43,8 @@ CREATE TABLE IF NOT EXISTS common_crawl_worker (
     -- Job currently held, if any. No FK - job rows get pruned.
     current_job_id          BIGINT UNSIGNED NULL,
 
-    -- Which claim loop current_job_id belongs to. A worker process runs two
-    -- independent claim loops (common_crawl_job for the Common Crawl WARC
-    -- pipeline, nutch_crawl_job for live Nutch crawls) - this disambiguates
-    -- which table current_job_id is a row in. NULL when idle.
-    current_job_kind        ENUM('common_crawl','nutch_crawl') NULL,
+    -- Which queue current_job_id belongs to. NULL when idle.
+    current_job_kind        ENUM('common_crawl') NULL,
 
     -- Fallback DB poll interval this worker is actually running with. Recorded
     -- so the dashboard shows the real value, not the one you think is deployed.

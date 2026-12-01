@@ -1,7 +1,7 @@
 // cdxverifyrunner.go - dedicated claim loop for cdx_verify jobs.
 //
 // cdx_verify reads the CDX index and writes probe_cache, like probe, but is
-// heavier, so it must not hold up the probe loop. Mirrors retopicrunner.go.
+// heavier, so it must not hold up the probe loop. Mirrors importurlrunner.go.
 package main
 
 import (

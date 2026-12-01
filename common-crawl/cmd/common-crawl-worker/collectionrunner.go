@@ -10,10 +10,10 @@
 // The URLs are known in advance, so the work is batched the way a domain import
 // is: one pass per archive to resolve them (pipeline.ResolveAll), then the
 // resolved captures are downloaded with pipeline.DownloadBatch (sorted, coalesced
-// Range requests, concurrent) and indexed with pipeline.IngestToSolr.
+// Range requests, concurrent) and written to disk.
 //
 // Its own queue and its own loop, kept apart from the import loop the same way
-// import_url and retopic are, so a long domain import never holds one up.
+// import_url is, so a long domain import never holds one up.
 package main
 
 import (
@@ -34,8 +34,8 @@ const (
 	collectionRawLinkLimit = 20000
 
 	// collectionChunkSegments is how many segments of one archive are downloaded
-	// and then indexed as one pass. Matches the domain import's batch size
-	// (COMMON_CRAWL_INGEST_BATCH_SIZE); logs showed 250 coalesced no better.
+	// as one pass. Matches the domain import's batch size
+	// (COMMON_CRAWL_DOWNLOAD_BATCH_SIZE); logs showed 250 coalesced no better.
 	collectionChunkSegments = 25
 
 	// collectionDepthAuto is the depth value for "whole domain if it is small
@@ -208,7 +208,7 @@ func (r *collectionRun) logf(level, format string, args ...any) {
 }
 
 // pipelineLogger adapts the shared pipeline's logger to the collection log. The
-// pipeline names its own stages (cdx_list, download, ingest), which are not
+// pipeline names its own stages (cdx_list, download), which are not
 // values of the collection stage column, so the collection's current stage is
 // used instead.
 func (r *collectionRun) pipelineLogger() pipeline.Logger {
@@ -506,21 +506,7 @@ func (c *worker) runCollectionJob(run *collectionRun) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		// Filter without a cap first. When more links qualify than the cap allows,
-		// the best ones are collected (nav over footer, shallow over deep, junk
-		// last) instead of the first N in page order. The seed's outlinks in Solr
-		// are not touched either way.
-		f := pipeline.FilterOutlinks(col.SeedURL, links, col.SameDomainOnly, 0)
-		if outlinkCap > 0 && len(f.Kept) > outlinkCap {
-			total := len(f.Kept)
-			picked, perr := pipeline.SeedPickedOutlinks(seedPath, outlinkCap)
-			if perr != nil {
-				run.logf(pipeline.LevelWarn, "could not rank the seed's links, using page order: %v", perr)
-			}
-			f.Kept = pipeline.PrioritizeOutlinks(f.Kept, picked, outlinkCap)
-			f.DroppedCap = total - len(f.Kept)
-			run.logf(pipeline.LevelInfo, "ranked the seed's links: %d picked from the page structure, cap %d of %d", len(picked), outlinkCap, total)
-		}
+		f := pipeline.FilterOutlinks(col.SeedURL, links, col.SameDomainOnly, outlinkCap)
 		run.stats.OutlinksFound = len(links)
 		run.stats.OutlinksKept = len(f.Kept)
 		run.stats.DroppedFilter = f.DroppedFilter
@@ -543,17 +529,17 @@ func (c *worker) runCollectionJob(run *collectionRun) (string, error) {
 	if err := run.checkCancel(); err != nil {
 		return "", err
 	}
-	seedErr := c.collectionFetchAndIndex(run, targets)
+	seedErr := c.collectionFetch(run, targets)
 	if errors.Is(seedErr, context.Canceled) {
 		return "", seedErr
 	}
 
 	run.flush(true)
-	summary := fmt.Sprintf("%d URL(s): %d found, %d not in Common Crawl, %d indexed, %d failed",
+	summary := fmt.Sprintf("%d URL(s): %d found, %d not in Common Crawl, %d downloaded, %d failed",
 		run.stats.OutlinksKept+1, run.stats.ResolvedFound, run.stats.ResolvedMissing,
-		run.stats.DocsIndexed, run.stats.FetchedFailed+run.stats.DocsFailed)
+		run.stats.FetchedOK, run.stats.FetchedFailed)
 	if seedErr != nil {
-		return "", fmt.Errorf("the seed was not indexed: %w", seedErr)
+		return "", fmt.Errorf("the seed was not downloaded: %w", seedErr)
 	}
 	return summary, nil
 }
@@ -680,13 +666,13 @@ func (c *worker) runDomainCollection(run *collectionRun, crawls []string) (bool,
 	if err := run.checkCancel(); err != nil {
 		return false, "", err
 	}
-	if err := c.collectionFetchAndIndex(run, targets); err != nil {
+	if err := c.collectionFetch(run, targets); err != nil {
 		return false, "", err
 	}
 	run.flush(true)
 
-	summary := fmt.Sprintf("whole domain %s: %d page(s) from %d archive(s), %d indexed, %d failed",
-		host, len(selected), len(per), run.stats.DocsIndexed, run.stats.FetchedFailed+run.stats.DocsFailed)
+	summary := fmt.Sprintf("whole domain %s: %d page(s) from %d archive(s), %d downloaded, %d failed",
+		host, len(selected), len(per), run.stats.FetchedOK, run.stats.FetchedFailed)
 	return true, summary, nil
 }
 
@@ -759,24 +745,18 @@ func (c *worker) collectionResolve(run *collectionRun, crawls, urls []string) ([
 	return out, nil
 }
 
-// collectionFetchAndIndex downloads and indexes every resolved target the way a
-// domain import does: grouped by archive, sorted by WARC file and offset so
-// neighbouring captures coalesce into single Range requests, downloaded
-// concurrently by pipeline.DownloadBatch, then indexed by IngestToSolr in
-// Solr-sized posts. Each chunk is one download pass plus one ingest pass.
+// collectionFetch downloads every resolved target the way a domain download
+// does: grouped by archive, sorted by WARC file and offset so neighbouring
+// captures coalesce into single Range requests, downloaded concurrently by
+// pipeline.DownloadBatch. Each chunk is one download pass.
 //
 // It returns the seed's error, if any, so the caller can fail the run for a seed
-// that was not indexed. Any other URL's failure is only an outcome on its row.
-func (c *worker) collectionFetchAndIndex(run *collectionRun, targets []collectionTarget) error {
+// that was not downloaded. Any other URL's failure is only an outcome on its row.
+func (c *worker) collectionFetch(run *collectionRun, targets []collectionTarget) error {
 	lg := run.pipelineLogger()
 	run.setStage(jobstore.CollStageFetch)
 
 	seedHost := pipeline.NormalizeToDomain(run.col.SeedURL)
-
-	var resolver *pipeline.TopicResolver
-	if run.col.Topic == "" {
-		resolver = pipeline.NewTopicResolver(c.db)
-	}
 
 	// Group by archive, keeping the order archives first appear in (newest first).
 	var order []string
@@ -787,7 +767,7 @@ func (c *worker) collectionFetchAndIndex(run *collectionRun, targets []collectio
 		}
 		byCrawl[t.crawlID] = append(byCrawl[t.crawlID], t)
 	}
-	run.logf(pipeline.LevelInfo, "fetching and indexing %d URL(s) from %d archive(s)", len(targets), len(order))
+	run.logf(pipeline.LevelInfo, "fetching %d URL(s) from %d archive(s)", len(targets), len(order))
 
 	var seedErr error
 	for _, crawl := range order {
@@ -827,7 +807,7 @@ func (c *worker) collectionFetchAndIndex(run *collectionRun, targets []collectio
 					end = len(pending)
 				}
 
-				missing, err := c.collectionChunk(run, lg, crawl, seedHost, resolver, pending[start:end], lastRound, &seedErr)
+				missing, err := c.collectionChunk(run, lg, crawl, seedHost, pending[start:end], lastRound, &seedErr)
 				if err != nil {
 					return err
 				}
@@ -840,13 +820,13 @@ func (c *worker) collectionFetchAndIndex(run *collectionRun, targets []collectio
 	return seedErr
 }
 
-// collectionChunk runs one download pass and one ingest pass over chunk, all
+// collectionChunk runs one download pass over chunk, all
 // from the same archive. A non-nil error stops the whole collection; per-URL
 // failures are recorded on their rows and counted. Targets whose segment did not
 // download are returned for a later retry pass; on lastRound they are instead
 // recorded as failed and nothing is returned.
 func (c *worker) collectionChunk(run *collectionRun, lg pipeline.Logger, crawl, seedHost string,
-	resolver *pipeline.TopicResolver, chunk []collectionTarget, lastRound bool, seedErr *error) ([]collectionTarget, error) {
+	chunk []collectionTarget, lastRound bool, seedErr *error) ([]collectionTarget, error) {
 
 	ctx := run.ctx
 	outDir := c.cfg.WARCDir(crawl, seedHost)
@@ -877,8 +857,6 @@ func (c *worker) collectionChunk(run *collectionRun, lg pipeline.Logger, crawl, 
 	}
 
 	// Which files actually arrived.
-	byPath := make(map[string]collectionTarget, len(chunk))
-	var files []string
 	var deferred []collectionTarget
 	for _, t := range chunk {
 		path, perr := pipeline.SegmentPath(outDir, t.seg)
@@ -895,68 +873,7 @@ func (c *worker) collectionChunk(run *collectionRun, lg pipeline.Logger, crawl, 
 			continue
 		}
 		run.stats.FetchedOK++
-		byPath[path] = t
-		files = append(files, path)
-	}
-	// IngestToSolr with no explicit files would index the whole directory, so
-	// never call it empty.
-	if len(files) == 0 {
-		return deferred, nil
-	}
-
-	// A file with no outcome yet when ingest returns is failed with the error.
-	finished := make(map[string]bool, len(files))
-	opts := pipeline.IngestOptions{
-		Topic:         run.col.Topic,
-		Resolver:      resolver,
-		Subcollection: crawl,
-		ExplicitFiles: files,
-		OnFile: func(path string, outcome pipeline.IngestFileOutcome, ferr error) {
-			t, ok := byPath[path]
-			if !ok {
-				return
-			}
-			finished[path] = true
-			switch outcome {
-			case pipeline.IngestFileIndexed:
-				run.stats.DocsIndexed++
-				run.markRow(t, jobstore.URLIndexed, "")
-			case pipeline.IngestFileSkippedType:
-				run.stats.DocsFailed++
-				run.markRow(t, jobstore.URLIndexFailed, "not an indexable HTML page")
-				if t.isSeed {
-					*seedErr = errors.New("the seed is not an indexable HTML page")
-				}
-			default:
-				run.stats.DocsFailed++
-				detail := "indexing failed"
-				if ferr != nil {
-					detail = ferr.Error()
-				}
-				run.markRow(t, jobstore.URLIndexFailed, detail)
-				if t.isSeed {
-					*seedErr = errors.New(detail)
-				}
-			}
-		},
-	}
-
-	run.logf(pipeline.LevelInfo, "archive %s: indexing %d page(s)", crawl, len(files))
-	if _, ingErr := pipeline.IngestToSolr(ctx, c.cfg, lg, crawl, seedHost, opts, nil); ingErr != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		run.logf(pipeline.LevelWarn, "indexing from %s stopped: %v", crawl, ingErr)
-		for path, t := range byPath {
-			if finished[path] {
-				continue
-			}
-			run.stats.DocsFailed++
-			run.markRow(t, jobstore.URLIndexFailed, ingErr.Error())
-			if t.isSeed {
-				*seedErr = ingErr
-			}
-		}
+		run.markRow(t, jobstore.URLFetched, "")
 	}
 	return deferred, nil
 }

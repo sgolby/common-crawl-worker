@@ -1,5 +1,5 @@
 // wwwfallback.go - the "bare domain does not resolve, try www." rule, shared by
-// the headless capture tool and the Nutch worker's DNS retry.
+// the worker's DNS checks.
 package pipeline
 
 import (

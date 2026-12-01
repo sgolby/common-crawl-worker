@@ -1,6 +1,6 @@
 // warc.go — minimal WARC record parsing.
 //
-// Port of cmd/cc-warc-to-solr/warc.go. Dependency-free (stdlib gzip only),
+// Dependency-free (stdlib gzip only),
 // targeting the mini segment files produced by the Range downloads in
 // download.go — each holds a single WARC record, not a full multi-gigabyte
 // archive, which is what makes this much simpler than a general WARC reader.
@@ -110,9 +110,9 @@ func isFeedContentType(contentType string) bool {
 	return strings.Contains(ct, "rss+xml") || strings.Contains(ct, "atom+xml")
 }
 
-// isIngestMime reports whether a CDX mime value is a page type the ingest
-// pipeline can index: HTML, or an RSS or Atom feed.
-func isIngestMime(mime string) bool {
+// isPageMime reports whether a CDX mime value is a page type the
+// downloader keeps: HTML, or an RSS or Atom feed.
+func isPageMime(mime string) bool {
 	return strings.Contains(strings.ToLower(mime), "text/html") || isFeedContentType(mime)
 }
 

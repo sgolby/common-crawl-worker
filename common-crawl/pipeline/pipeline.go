@@ -1,14 +1,13 @@
 // pipeline.go — shared types for the Common Crawl import pipeline.
 //
 // This package holds the stage logic behind the Admin-driven Common Crawl
-// import: probe, CDX listing, WARC segment listing, segment download, and
-// Solr ingest. It is a port of the proven CLI tools in
+// download: probe, CDX listing, WARC segment listing and segment download.
+// It is a port of the proven CLI tools in
 // linux-server/scripts/common-crawl/go/, restructured so the same code can be
 // driven by a long-running worker instead of a one-shot process:
 //
 //   - progress and errors go to a Logger rather than os.Stderr
 //   - every stage takes a context.Context and can be cancelled mid-run
-//   - topic resolution uses an *sql.DB rather than shelling out to the mysql CLI
 //   - filesystem roots are explicit parameters, not derived from $HOME
 //
 // The CLI tools are deliberately left untouched. Until they are collapsed into
@@ -46,8 +45,6 @@ const (
 	StageCDXList    = "cdx_list"
 	StageWARCList   = "warc_list"
 	StageDownload   = "download"
-	StageIngest     = "ingest"
-	StageRetopic    = "retopic"
 	StageNotPresent = "not_present" // probe: domain absent from this crawl (not an error)
 	StageZeroPages  = "zero_pages"  // cdx_verify: domain absent or has 0 pages in this crawl
 	StagePartial    = "partial"     // import: completed but some segments had download errors
@@ -104,31 +101,8 @@ type Config struct {
 	// shared with the standalone CLI tools so a cluster.idx is never fetched twice.
 	ClusterIdxBaseDir string
 
-	// SolrURL is the Solr base URL, e.g. http://localhost:8983 (no /solr).
-	SolrURL string
-
-	// SolrCore is the core to index into, e.g. "nutch".
-	SolrCore string
-
 	// UserAgent identifies us to Common Crawl. Keep a contact address in it.
 	UserAgent string
-
-	// NutchScriptsDir is where linux-server/scripts/nutch/crawl-{direct,bulk,
-	// spider}.sh are deployed, e.g. /home/crawler/scripts/nutch. Empty means
-	// the caller falls back to that same default — see nutchScriptsDir() in
-	// cmd/common-crawl-worker/nutchrunner.go.
-	NutchScriptsDir string
-
-	// NutchVarDir is the base directory for Nutch crawl data.
-	// Segments live at <NutchVarDir>/crawldata/<class>/segments/.
-	// Default: /var/nutch. Set via NUTCH_VAR_DIR.
-	NutchVarDir string
-
-	// OutlinkExtractorBin is the path to the outlinks-extractor binary.
-	// Runs after each crawl to push external outlinks into Solr.
-	// Default: ~/tools/bin/outlinks-extractor. Set via OUTLINK_EXTRACTOR_BIN.
-	// Empty string disables outlink extraction.
-	OutlinkExtractorBin string
 
 	// DownloadConcurrency is how many WARC segment HTTP Range requests run in
 	// parallel inside DownloadSegments. 0 or 1 means serial. Default 1.
@@ -169,8 +143,6 @@ func DefaultConfig() (Config, error) {
 		URLDumpBaseDir:    base,
 		WARCBaseDir:       "/var/warc/segments",
 		ClusterIdxBaseDir: "/var/warc/indexes",
-		SolrURL:           "http://localhost:8983",
-		SolrCore:          "nutch",
 		UserAgent:         DefaultUserAgent,
 	}, nil
 }

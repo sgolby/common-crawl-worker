@@ -20,9 +20,9 @@
 --   duplicate      same digest already collected earlier, skipped
 --   resolved       capture chosen, not yet fetched
 --   fetch_failed   WARC range fetch failed
---   fetched        WARC record fetched, not yet imported
---   indexed        written to Solr
---   index_failed   Solr import failed
+--   fetched        WARC record saved to disk
+--   indexed        unused
+--   index_failed   unused
 --
 -- crawl_id and the warc_* columns describe the capture that was chosen
 -- (newest 200). digest is the CDX content digest, used for the unchanged check.

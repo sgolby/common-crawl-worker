@@ -1,8 +1,8 @@
 // main.go — common-crawl-worker  (SHOULD HAVE BEEN NAMED crawl-worker — rename is pending).
 //
 // ============================================================================
-// THIS BINARY HANDLES: Common Crawl WARC jobs + Nutch live crawls
-//                      + screenshot / headless HTML-collect jobs.
+// THIS BINARY HANDLES: Common Crawl probe, domain download, single-URL and
+//                      collection jobs. It downloads WARC data; it does not index it.
 // ============================================================================
 //
 // A long-running worker that executes Common Crawl import jobs queued by the
@@ -28,11 +28,6 @@
 //	COMMON_CRAWL_URL_DUMP_DIR       CDX listing root (default /var/warc/indexes)
 //	COMMON_CRAWL_WARC_DIR           WARC root dir; segments live at $dir/segments (default /var/warc)
 //	COMMON_CRAWL_INDEX              cluster.idx cache root (default /var/warc/indexes)
-//	SOLR_URL              default http://localhost:8983
-//	SOLR_CORE             default nutch
-//	NUTCH_SCRIPTS_DIR     where crawl-{direct,bulk,spider}.sh live
-//	                      (default /home/crawler/scripts/nutch) — see
-//	                      nutchrunner.go, the live-Nutch-crawl claim loop
 //
 // The database user should be one dedicated to the worker rather than the
 // web application's. Machine traffic is then separately attributable in
@@ -58,7 +53,6 @@ import (
 	"time"
 
 	"gosearchtools/common-crawl/jobstore"
-	"gosearchtools/common-crawl/nutchjobstore"
 	"gosearchtools/common-crawl/pipeline"
 	"gosearchtools/config"
 	"gosearchtools/datastore"
@@ -89,16 +83,10 @@ const (
 
 // worker holds everything the runner and the API both need.
 //
-// This process runs THREE independent claim loops:
-//   - common_crawl_job  (Common Crawl WARC ingestion / retopic / probe)
-//   - nutch_crawl_job   (live Nutch crawls — screenshotrunner.go)
-//   - tool_screenshot_queue (screenshot / HTML-collect — screenshotrunner.go)
-//
-// Each loop is independent so a multi-hour Nutch crawl never blocks WARC
-// ingestion, and neither blocks screenshot collection.
+// This process runs independent claim loops for common_crawl_job (domain
+// download), probe, import_url and cdx_verify jobs, plus the collection queue.
 type worker struct {
 	store      *jobstore.Store
-	nutchStore *nutchjobstore.Store
 	cfg        pipeline.Config
 	db         *sql.DB
 	logger     *log.Logger
@@ -126,17 +114,8 @@ type worker struct {
 	// look again as soon as it is free.
 	wake chan struct{}
 
-	// nutchWake is the same idea for the nutch_crawl_job claim loop.
-	nutchWake chan struct{}
-
 	// probeWake kicks the dedicated probe claim loop independently of the main loop.
 	probeWake chan struct{}
-
-	// screenshotWake kicks the tool_screenshot_queue claim loop.
-	screenshotWake chan struct{}
-
-	// retopicWake kicks the dedicated retopic claim loop.
-	retopicWake chan struct{}
 
 	// importURLWake kicks the dedicated import_url claim loop.
 	importURLWake chan struct{}
@@ -156,23 +135,11 @@ type worker struct {
 	// cancelCurrent stops the running common_crawl_job. Replaced on each claim.
 	cancelCurrent context.CancelFunc
 
-	// nutchCurrentJob/nutchCurrentStage/nutchCancelCurrent are the same idea,
-	// tracked separately because a nutch_crawl_job can be running at the same
-	// time as a common_crawl_job.
-	nutchCurrentJob    uint64
-	nutchCurrentStage  string
-	nutchCancelCurrent context.CancelFunc
-
 	// probeCancelCurrent stops a running probe job from the dedicated probe
 	// loop. Tracked separately so cancellation is scoped to the probe loop
 	// and does not interfere with the main import loop.
 	probeCurrentJob    uint64
 	probeCancelCurrent context.CancelFunc
-
-	// retopicCancelCurrent stops a running retopic job from the dedicated
-	// retopic loop, tracked separately like the probe loop's.
-	retopicCurrentJob    uint64
-	retopicCancelCurrent context.CancelFunc
 
 	// importURLCancelCurrent stops a running import_url job from its own loop.
 	importURLCurrentJob    uint64
@@ -221,9 +188,9 @@ type worker struct {
 	memUsedMB  uint64
 	memTotalMB uint64
 
-	// ingestBatchSize is how many segments to download before triggering an
-	// ingest pass. Set via COMMON_CRAWL_INGEST_BATCH_SIZE (default 25).
-	ingestBatchSize int
+	// downloadBatchSize is how many segments are downloaded per pass.
+	// Set via COMMON_CRAWL_DOWNLOAD_BATCH_SIZE (default 25).
+	downloadBatchSize int
 }
 
 func main() {
@@ -295,15 +262,12 @@ func main() {
 	apiSrv := c.startAPI()
 
 	var wg sync.WaitGroup
-	wg.Add(12)
+	wg.Add(9)
 	go func() { defer wg.Done(); c.runClaimLoop(ctx) }()
 	go func() { defer wg.Done(); c.runCDXVerifyClaimLoop(ctx) }()
 	go func() { defer wg.Done(); c.runCollectionClaimLoop(ctx) }()
 	go func() { defer wg.Done(); c.runImportURLClaimLoop(ctx) }()
-	go func() { defer wg.Done(); c.runRetopicClaimLoop(ctx) }()
-	go func() { defer wg.Done(); c.runNutchClaimLoop(ctx) }()
 	go func() { defer wg.Done(); c.runProbeClaimLoop(ctx) }()
-	go func() { defer wg.Done(); c.runScreenshotClaimLoop(ctx) }()
 	go func() { defer wg.Done(); c.runHeartbeat(ctx) }()
 	go func() { defer wg.Done(); c.runDiskCheck(ctx) }()
 	go func() { defer wg.Done(); c.runCPUCheck(ctx) }()
@@ -370,14 +334,13 @@ func newWorker(logger *log.Logger) (*worker, error) {
 	pipeline.SetBlockIndexCacheLimitMB(blockIndexMB)
 	logger.Printf("block index cache limit: %d MB", blockIndexMB)
 
-	ingestBatchSize := envInt("COMMON_CRAWL_INGEST_BATCH_SIZE", 25)
-	if ingestBatchSize < 1 {
-		ingestBatchSize = 25
+	downloadBatchSize := envInt("COMMON_CRAWL_DOWNLOAD_BATCH_SIZE", 25)
+	if downloadBatchSize < 1 {
+		downloadBatchSize = 25
 	}
 
 	c := &worker{
 		store:             jobstore.New(db),
-		nutchStore:        nutchjobstore.New(db),
 		cfg:               pipeCfg,
 		db:                db,
 		logger:            logger,
@@ -390,12 +353,9 @@ func newWorker(logger *log.Logger) (*worker, error) {
 		jobPacingDelay:    jobPacingBase,
 
 		collectionPacingDelay: jobPacingBase,
-		ingestBatchSize:   ingestBatchSize,
+		downloadBatchSize: downloadBatchSize,
 		wake:              make(chan struct{}, 1),
-		nutchWake:         make(chan struct{}, 1),
 		probeWake:         make(chan struct{}, 1),
-		screenshotWake:    make(chan struct{}, 1),
-		retopicWake:       make(chan struct{}, 1),
 		importURLWake:     make(chan struct{}, 1),
 		cdxVerifyWake:     make(chan struct{}, 1),
 		collectionWake:    make(chan struct{}, 1),
@@ -454,37 +414,8 @@ func pipelineConfigFromEnv() (pipeline.Config, error) {
 	if v := os.Getenv("COMMON_CRAWL_INDEX"); v != "" {
 		cfg.ClusterIdxBaseDir = v
 	}
-	if v := os.Getenv("SOLR_URL"); v != "" {
-		cfg.SolrURL = v
-	}
-	if v := os.Getenv("SOLR_CORE"); v != "" {
-		cfg.SolrCore = v
-	}
-	if v := os.Getenv("NUTCH_SCRIPTS_DIR"); v != "" {
-		cfg.NutchScriptsDir = v
-	}
-	if v := os.Getenv("NUTCH_VAR_DIR"); v != "" {
-		cfg.NutchVarDir = v
-	}
-	if cfg.NutchVarDir == "" {
-		cfg.NutchVarDir = "/var/nutch"
-	}
-	if v := os.Getenv("OUTLINK_EXTRACTOR_BIN"); v != "" {
-		cfg.OutlinkExtractorBin = v
-	}
-	if cfg.OutlinkExtractorBin == "" {
-		if home, err := os.UserHomeDir(); err == nil {
-			cfg.OutlinkExtractorBin = filepath.Join(home, "tools", "bin", "outlinks-extractor")
-		}
-	}
 	if cfg.WARCBaseDir == "" {
 		cfg.WARCBaseDir = "/var/warc/segments"
-	}
-	if cfg.SolrURL == "" {
-		cfg.SolrURL = "http://localhost:8983"
-	}
-	if cfg.SolrCore == "" {
-		cfg.SolrCore = "nutch"
 	}
 	if cfg.UserAgent == "" {
 		cfg.UserAgent = pipeline.DefaultUserAgent
@@ -556,38 +487,6 @@ func (c *worker) canRunProbe() bool {
 	}
 	for _, t := range caps {
 		if t == jobstore.TypeProbe {
-			return true
-		}
-	}
-	return false
-}
-
-// canRunNutch reports whether this worker should claim nutch_crawl_job jobs.
-func (c *worker) canRunNutch() bool {
-	c.configMu.RLock()
-	caps := c.capabilities
-	c.configMu.RUnlock()
-	if caps == nil {
-		return true
-	}
-	for _, t := range caps {
-		if t == "nutch" {
-			return true
-		}
-	}
-	return false
-}
-
-// canRunScreenshot reports whether this worker should process screenshot queue jobs.
-func (c *worker) canRunScreenshot() bool {
-	c.configMu.RLock()
-	caps := c.capabilities
-	c.configMu.RUnlock()
-	if caps == nil {
-		return true
-	}
-	for _, t := range caps {
-		if t == "screenshot" {
 			return true
 		}
 	}

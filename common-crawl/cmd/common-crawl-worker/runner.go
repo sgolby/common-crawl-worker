@@ -52,7 +52,7 @@ func (c *worker) runJob(ctx context.Context, job *jobstore.Job) error {
 	lg := c.jobLogger(jobCtx, job.ID)
 
 	// Disk check before every job. Import jobs write large amounts of data;
-	// probe/retopic jobs do not, but a consistent pre-run check avoids surprises.
+	// probe jobs do not, but a consistent pre-run check avoids surprises.
 	c.mu.Lock()
 	diskFull := c.diskFull
 	diskStatus := c.diskStatus
@@ -79,8 +79,6 @@ func (c *worker) runJob(ctx context.Context, job *jobstore.Job) error {
 		summary, err = c.runImportJob(jobCtx, job, lg)
 	case jobstore.TypeImportURL:
 		summary, err = c.runImportURLJob(jobCtx, job, lg)
-	case jobstore.TypeRetopic:
-		summary, err = c.runRetopicJob(jobCtx, job, lg)
 	case jobstore.TypeCDXVerify:
 		summary, err = c.runCDXVerifyJob(jobCtx, job, lg)
 	default:
@@ -360,15 +358,15 @@ func (c *worker) runImportJob(ctx context.Context, job *jobstore.Job, lg pipelin
 	c.noteDBWrite()
 
 	if total == 0 {
-		lg.Log(pipeline.LevelWarn, pipeline.StageWARCList, "no segments to download — nothing to import")
+		lg.Log(pipeline.LevelWarn, pipeline.StageWARCList, "no segments to download — nothing to download")
 		return fmt.Sprintf("%s: 0 segments", job.Domain), nil
 	}
 
-	// ---- Download + Ingest (batched) ------------------------------------
+	// ---- Download (batched) ---------------------------------------------
 	// Load the output directory ONCE into a filename set (O(1) lookup), then
 	// iterate batches. Batches where every file is already on disk are skipped
-	// entirely (no download, no ingest). Batches with any missing file go
-	// through DownloadBatch, which stats only those N files, then ingest.
+	// entirely (no download). Batches with any missing file go
+	// through DownloadBatch, which stats only those N files.
 	// No directory re-scan between batches.
 
 	outDir := c.cfg.WARCDir(crawl, job.Domain)
@@ -386,24 +384,10 @@ func (c *worker) runImportJob(ctx context.Context, job *jobstore.Job, lg pipelin
 	_ = c.store.UpdateCounters(ctx, job.ID, jobstore.Counters{SegmentsTotal: &total})
 	c.noteDBWrite()
 
-	// Read the current docs_indexed from the DB so cumulative totals survive
-	// across restarts. Failures here are non-fatal; we fall back to 0.
-	var priorIndexed int
-	_ = c.db.QueryRowContext(ctx,
-		"SELECT COALESCE(docs_indexed, 0) FROM common_crawl_job WHERE id = ?", job.ID,
-	).Scan(&priorIndexed)
-
-	opts := pipeline.IngestOptions{Topic: job.Topic, Subcollection: crawl}
-	if job.Topic == "" {
-		opts.Resolver = pipeline.NewTopicResolver(c.db)
-	}
-
-	batchSize := c.ingestBatchSize
+	batchSize := c.downloadBatchSize
 	var (
 		dlTotalBytes   int64
 		dlTotalElapsed time.Duration
-		totalIndexed   int
-		totalFailed    int
 	)
 
 	batchStart := 0
@@ -423,7 +407,7 @@ func (c *worker) runImportJob(ctx context.Context, job *jobstore.Job, lg pipelin
 		batch := segments[batchStart:batchEnd]
 
 		// Skip batches where every file is already on disk — these were
-		// downloaded and ingested in a prior run.
+		// downloaded in a prior run.
 		if pipeline.BatchAllPresent(batch, outDir, existing) {
 			batchStart = batchEnd
 			done := batchStart
@@ -433,7 +417,7 @@ func (c *worker) runImportJob(ctx context.Context, job *jobstore.Job, lg pipelin
 		}
 
 		c.setStage(ctx, job.ID, pipeline.StageDownload)
-		dl, paths, dlErr := pipeline.DownloadBatch(ctx, c.cfg, lg, outDir, batch,
+		dl, _, dlErr := pipeline.DownloadBatch(ctx, c.cfg, lg, outDir, batch,
 			c.progressWriter(ctx, job.ID))
 		dlTotalBytes += dl.TotalBytes
 		dlTotalElapsed += dl.Elapsed
@@ -447,28 +431,6 @@ func (c *worker) runImportJob(ctx context.Context, job *jobstore.Job, lg pipelin
 		lg.Log(pipeline.LevelInfo, pipeline.StageDownload, fmt.Sprintf(
 			"position: %s of %s segments done (%.1f%%)",
 			pipeline.FormatInt(batchStart), pipeline.FormatInt(total), float64(batchStart)/float64(total)*100))
-
-		if len(paths) > 0 {
-			c.setStage(ctx, job.ID, pipeline.StageIngest)
-			batchOpts := opts
-			batchOpts.ExplicitFiles = paths
-			ing, ingErr := pipeline.IngestToSolr(ctx, c.cfg, lg, crawl, job.Domain, batchOpts,
-				c.progressWriter(ctx, job.ID))
-			totalIndexed += ing.Indexed
-			totalFailed += ing.Failed
-			cumulative := priorIndexed + totalIndexed
-			_ = c.store.UpdateCounters(ctx, job.ID, jobstore.Counters{
-				DocsIndexed: &cumulative,
-				DocsFailed:  &totalFailed,
-			})
-			c.noteDBWrite()
-			if ingErr != nil {
-				return "", fmt.Errorf("indexing %s: %w", job.Domain, ingErr)
-			}
-			lg.Log(pipeline.LevelInfo, pipeline.StageIngest, fmt.Sprintf(
-				"batch complete: %d indexed this pass (%s total across all runs)",
-				ing.Indexed, pipeline.FormatInt(priorIndexed+totalIndexed)))
-		}
 
 		if job.MaxSegments > 0 && batchStart >= job.MaxSegments {
 			break
@@ -489,21 +451,14 @@ func (c *worker) runImportJob(ctx context.Context, job *jobstore.Job, lg pipelin
 		dlSpeed = fmt.Sprintf("%d segments (skipped/cached)", len(existing))
 	}
 	lg.Log(pipeline.LevelInfo, "", fmt.Sprintf(
-		"=== summary: probe %s | cdx_list %s | download+ingest %s (%s) | total %s — %d indexed, %d failed ===",
+		"=== summary: probe %s | cdx_list %s | download %s (%s) | total %s ===",
 		pipeline.FormatDuration(probeElapsed),
 		pipeline.FormatDuration(cdxElapsed),
 		pipeline.FormatDuration(dlTotalElapsed),
 		dlSpeed,
 		pipeline.FormatDuration(totalElapsed),
-		totalIndexed, totalFailed,
 	))
-
-	if totalFailed > 0 {
-		lg.Log(pipeline.LevelWarn, pipeline.StagePartial,
-			fmt.Sprintf("%d segment(s) had errors — %d indexed, %d failed", totalFailed, totalIndexed, totalFailed))
-		c.setStage(ctx, job.ID, pipeline.StagePartial)
-	}
-	return fmt.Sprintf("%s in %s: %d indexed, %d failed", job.Domain, crawl, totalIndexed, totalFailed), nil
+	return fmt.Sprintf("%s in %s: %d segment(s) downloaded", job.Domain, crawl, batchStart), nil
 }
 
 // runCDXVerifyJob runs probe + CDX listing only. If the listing returns 0
@@ -554,8 +509,8 @@ func (c *worker) runCDXVerifyJob(ctx context.Context, job *jobstore.Job, lg pipe
 }
 
 // runImportURLJob collects a single exact URL: CDX lookup, one segment
-// download, one document ingested. job.Domain is the normalised host (used for
-// the WARC directory layout and topic resolution); job.URL is the exact page.
+// download. job.Domain is the normalised host (used for the WARC directory
+// layout); job.URL is the exact page.
 func (c *worker) runImportURLJob(ctx context.Context, job *jobstore.Job, lg pipeline.Logger) (string, error) {
 	crawl, err := c.resolveCrawl(ctx, job, lg)
 	if err != nil {
@@ -597,90 +552,8 @@ func (c *worker) runImportURLJob(ctx context.Context, job *jobstore.Job, lg pipe
 	_ = c.store.UpdateCounters(ctx, job.ID, jobstore.Counters{SegmentsTotal: &one, SegmentsDone: &one})
 	c.noteDBWrite()
 
-	// ---- Ingest --------------------------------------------------------------
-	c.setStage(ctx, job.ID, pipeline.StageIngest)
-	if err := c.checkCancel(ctx, job.ID); err != nil {
-		return "", err
-	}
-
-	opts := pipeline.IngestOptions{Topic: job.Topic, Subcollection: crawl}
-	if job.Topic == "" {
-		opts.Resolver = pipeline.NewTopicResolver(c.db)
-	}
-
-	ingestErr := pipeline.IngestOneSegment(ctx, c.cfg, lg, path, opts)
-	indexed, failed := 0, 0
-	if ingestErr != nil {
-		failed = 1
-	} else {
-		indexed = 1
-	}
-	_ = c.store.UpdateCounters(ctx, job.ID, jobstore.Counters{DocsIndexed: &indexed, DocsFailed: &failed})
-	c.noteDBWrite()
-
-	if ingestErr != nil {
-		return "", fmt.Errorf("indexing %s: %w", job.URL, ingestErr)
-	}
-	return fmt.Sprintf("%s indexed", job.URL), nil
+	return fmt.Sprintf("%s saved to %s", job.URL, path), nil
 }
-
-// runRetopicJob rewrites the topic on documents already in the index.
-func (c *worker) runRetopicJob(ctx context.Context, job *jobstore.Job, lg pipeline.Logger) (string, error) {
-	c.setStage(ctx, job.ID, pipeline.StageRetopic)
-
-	if strings.TrimSpace(job.Topic) == "" {
-		return "", errors.New("no topic supplied for the rewrite")
-	}
-
-	// Admin marks an "and all subdomains" job by queueing the domain as "*.host".
-	host := job.Domain
-	subdomains := strings.HasPrefix(host, "*.")
-	host = strings.TrimPrefix(host, "*.")
-
-	// Topic "auto" = re-topic each page: read every Solr document under the
-	// target, classify its own text, apply the multi-topic domain rules.
-	if job.Topic == pipeline.ReclassifyTopic {
-		if c.db == nil {
-			return "", errors.New("re-topic each page needs the database (classifier, multi-topic domains)")
-		}
-		res, err := pipeline.Reclassify(ctx, c.cfg, lg, c.db, pipeline.ReclassifyOptions{
-			Host:       host,
-			Subdomains: subdomains,
-			URLPrefix:  job.URL,
-		}, c.progressWriter(ctx, job.ID))
-		changed := res.Changed
-		_ = c.store.UpdateCounters(ctx, job.ID, jobstore.Counters{DocsIndexed: &changed})
-		c.noteDBWrite()
-		if err != nil {
-			return "", err
-		}
-		return fmt.Sprintf("%s: %d page(s) classified, %d changed (%d from partition/backup), %d unchanged, %d unsure, %d partition(s) learned",
-			job.Domain, res.Matched, res.Changed, res.Fallback, res.Unchanged, res.Unsure, res.Learned), nil
-	}
-
-	res, err := pipeline.Retopic(ctx, c.cfg, lg, pipeline.RetopicOptions{
-		Host:       host,
-		Subdomains: subdomains,
-		URLPrefix:  job.URL,
-		NewTopic:  job.Topic,
-		// Only documents that came in unlabelled are rewritten, so a topic set
-		// by hand is never clobbered by a later bulk run.
-		OnlyCurrentTopic: pipeline.NoTopic,
-	}, c.progressWriter(ctx, job.ID))
-
-	rewritten := res.Rewritten
-	_ = c.store.UpdateCounters(ctx, job.ID, jobstore.Counters{DocsIndexed: &rewritten})
-	c.noteDBWrite()
-
-	if err != nil {
-		return "", err
-	}
-	return fmt.Sprintf("%s: %d rewritten to %q", job.Domain, res.Rewritten, job.Topic), nil
-}
-
-// ---------------------------------------------------------------------------
-// Support
-// ---------------------------------------------------------------------------
 
 // resolveCrawl returns the job's crawl, resolving the latest one and writing it
 // back when the job was queued without it. Pinning it at claim time means a
@@ -763,9 +636,6 @@ func (c *worker) progressWriter(ctx context.Context, jobID uint64) pipeline.Prog
 		case pipeline.StageDownload:
 			done := p.Done
 			counters.SegmentsDone = &done
-		case pipeline.StageIngest, pipeline.StageRetopic:
-			done := p.Done
-			counters.DocsIndexed = &done
 		default:
 			// The listing stages report partitions, which have no counter of
 			// their own — the log line is the progress signal there.

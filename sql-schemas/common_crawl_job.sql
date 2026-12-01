@@ -16,10 +16,10 @@ CREATE TABLE IF NOT EXISTS common_crawl_job (
     id                  BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
 
     -- probe      = existence + rough page count only, no downloads (interactive)
-    -- import     = full pipeline: cdx_list -> warc_list -> download -> ingest, whole domain
-    -- import_url = single-page pipeline: cdx_list -> download -> ingest, one exact URL (see `url` below)
-    -- retopic    = rewrite the `topic` field on documents already in Solr
-    job_type            ENUM('probe','import','import_url','retopic') NOT NULL,
+    -- import     = whole domain: cdx_list -> warc_list -> download
+    -- import_url = one exact URL: cdx_list -> download (see `url` below)
+    -- cdx_verify = probe + CDX listing only, no WARC download
+    job_type            ENUM('probe','import','import_url','cdx_verify') NOT NULL,
 
     -- 'cancelling' is only used when a running job could not be cancelled via
     -- the worker's HTTP API (worker unreachable); the worker picks it up at its
@@ -28,7 +28,7 @@ CREATE TABLE IF NOT EXISTS common_crawl_job (
                             NOT NULL DEFAULT 'queued',
 
     -- Current pipeline stage. NULL until the job is claimed.
-    stage               ENUM('probe','cdx_list','warc_list','download','ingest','retopic','not_present','zero_pages','partial') NULL,
+    stage               ENUM('probe','cdx_list','warc_list','download','not_present','zero_pages','partial','disk_full') NULL,
 
     -- Bare hostname, already normalised (ccutil.NormalizeToDomain) before insert
     domain              VARCHAR(255) NOT NULL,
@@ -40,9 +40,7 @@ CREATE TABLE IF NOT EXISTS common_crawl_job (
     -- crawl when the job is claimed" - resolved value is written back here.
     crawl_id            VARCHAR(40) NULL,
 
-    -- Explicit topic applied to every document in this job.
-    -- NULL = resolve per-URL from url_topic_map (falls back to 'no_topic').
-    -- For job_type='retopic' this is the NEW topic being written.
+    -- Optional free-text label for the job. The worker does not interpret it.
     topic               VARCHAR(64) NULL,
 
     -- Cap on WARC segments downloaded (the -max flag). NULL = no cap.

@@ -7,7 +7,7 @@
 -- COMMON_CRAWL_API_SECRET from its .env and accepts all job types.
 --
 -- capabilities: '*' = all job types; otherwise a comma-separated list of
--- accepted job_type values (probe, cdx_verify, import, import_url, retopic,
+-- accepted job_type values (probe, cdx_verify, import, import_url,
 -- collection).
 --
 -- claim_delay_seconds: a queued job must be at least this old (measured from

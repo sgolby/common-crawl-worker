@@ -1,8 +1,7 @@
 // importurlrunner.go - dedicated claim loop for import_url (single URL) jobs.
 //
-// One URL is one CDX lookup, one segment download and one ingest, so it should
-// not wait behind a multi-hour domain import in runClaimLoop. Mirrors
-// retopicrunner.go.
+// One URL is one CDX lookup, one segment download, so it should
+// not wait behind a multi-hour domain import in runClaimLoop.
 package main
 
 import (
