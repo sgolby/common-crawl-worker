@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Probe a Domain</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<nav>
+  <a class="current" href="/admin/servers/common-crawl-probe">Probe</a>
+  <a href="/admin/servers/common-crawl-collect">Collect</a>
+</nav>
+<main>
+  <div class="card">
+    <h1>Is it in Common Crawl?</h1>
+    <div class="field">
+      <label for="url">Domain or URL</label>
+      <input type="text" id="url" class="wide" placeholder="example.com" autocomplete="off" autofocus>
+    </div>
+    <div class="field">
+      <label for="crawl">Archive</label>
+      <select id="crawl" class="crawl-select"><option value="">Latest archive</option></select>
+    </div>
+    <div class="actions"><button id="go">Probe</button></div>
+    <p class="hint">Checks the index and estimates how many pages the domain has. Nothing is downloaded. A domain checked before answers instantly.</p>
+    <div class="result" id="result"></div>
+  </div>
+</main>
+<script src="/static/app.js"></script>
+<script>
+var stop = null;
+var btn = document.getElementById('go');
+var out = document.getElementById('result');
+
+function probe() {
+  if (stop) stop();
+  out.innerHTML = '';
+  btn.disabled = true;
+  postForm('/api/probe', {
+    url: document.getElementById('url').value,
+    crawl: document.getElementById('crawl').value
+  }).then(function (d) {
+    if (d.error) { out.textContent = d.error; btn.disabled = false; return; }
+    if (d.cached) { out.innerHTML = probeHTML(d.probe); btn.disabled = false; return; }
+    out.innerHTML = '<div class="status" id="status"></div><pre class="log" id="log"></pre><div id="found"></div>';
+    stop = followJob(d.job_id, function (job) {
+      document.getElementById('status').textContent = jobStatusText(job);
+      document.getElementById('log').textContent = logText(job);
+      if (job.probe) document.getElementById('found').innerHTML = probeHTML(job.probe);
+      if (job.state !== 'queued' && job.state !== 'running' && job.state !== 'cancelling') btn.disabled = false;
+    });
+  }).catch(function () { out.textContent = 'The request failed.'; btn.disabled = false; });
+}
+
+btn.addEventListener('click', probe);
+document.getElementById('url').addEventListener('keydown', function (e) { if (e.key === 'Enter') probe(); });
+loadCrawlIDs();
+</script>
+</body>
+</html>

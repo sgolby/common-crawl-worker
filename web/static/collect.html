@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Collect from Common Crawl</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<nav>
+  <a href="/admin/servers/common-crawl-probe">Probe</a>
+  <a class="current" href="/admin/servers/common-crawl-collect">Collect</a>
+</nav>
+<main>
+  <div class="card">
+    <h1>Get one page</h1>
+    <div class="field">
+      <label for="page-url">Page URL</label>
+      <input type="text" id="page-url" class="wide" placeholder="https://example.com/about" autocomplete="off" autofocus>
+    </div>
+    <div class="field">
+      <label for="page-crawl">Archive</label>
+      <select id="page-crawl" class="crawl-select"><option value="">Latest archive</option></select>
+    </div>
+    <div class="actions"><button id="page-go">Get page</button></div>
+    <p class="hint">Finds the page in the index and downloads only its WARC record.</p>
+    <div class="result" id="page-result"></div>
+  </div>
+
+  <div class="card">
+    <h1>Get a domain</h1>
+    <div class="field">
+      <label for="dom-name">Domain</label>
+      <input type="text" id="dom-name" class="wide" placeholder="example.com" autocomplete="off">
+    </div>
+    <div class="field">
+      <label for="dom-crawl">Archive</label>
+      <select id="dom-crawl" class="crawl-select"><option value="">Latest archive</option></select>
+    </div>
+    <div class="field">
+      <label for="dom-max">Segment limit</label>
+      <input type="number" id="dom-max" class="narrow" min="0" max="100000" placeholder="0" autocomplete="off">
+    </div>
+    <div class="actions"><button id="dom-go">Download</button></div>
+    <p class="hint">Downloads the domain's WARC files. Leave the segment limit empty or 0 for no limit.</p>
+    <div class="result" id="dom-result"></div>
+  </div>
+</main>
+<script src="/static/app.js"></script>
+<script>
+function wire(btnID, outID, endpoint, collect) {
+  var btn = document.getElementById(btnID);
+  var out = document.getElementById(outID);
+  var stop = null;
+  function run() {
+    if (stop) stop();
+    out.innerHTML = '';
+    btn.disabled = true;
+    postForm(endpoint, collect()).then(function (d) {
+      if (d.error) { out.textContent = d.error; btn.disabled = false; return; }
+      out.innerHTML = '<div class="status"></div><pre class="log"></pre><div class="found"></div>';
+      stop = followJob(d.job_id, function (job) {
+        out.querySelector('.status').textContent = jobStatusText(job);
+        out.querySelector('.log').textContent = logText(job);
+        out.querySelector('.found').innerHTML = filesHTML(job);
+        if (job.state !== 'queued' && job.state !== 'running' && job.state !== 'cancelling') btn.disabled = false;
+      });
+    }).catch(function () { out.textContent = 'The request failed.'; btn.disabled = false; });
+  }
+  btn.addEventListener('click', run);
+}
+
+wire('page-go', 'page-result', '/api/collect-url', function () {
+  return { url: document.getElementById('page-url').value, crawl: document.getElementById('page-crawl').value };
+});
+wire('dom-go', 'dom-result', '/api/collect-domain', function () {
+  return {
+    domain: document.getElementById('dom-name').value,
+    crawl: document.getElementById('dom-crawl').value,
+    max_segments: document.getElementById('dom-max').value
+  };
+});
+document.getElementById('page-url').addEventListener('keydown', function (e) { if (e.key === 'Enter') document.getElementById('page-go').click(); });
+document.getElementById('dom-name').addEventListener('keydown', function (e) { if (e.key === 'Enter') document.getElementById('dom-go').click(); });
+loadCrawlIDs();
+</script>
+</body>
+</html>

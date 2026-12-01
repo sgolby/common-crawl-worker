@@ -1,0 +1,100 @@
+// web/static/app.js - shared helpers for the Common Crawl pages.
+
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+    return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+  });
+}
+
+function fmtInt(n) {
+  return Number(n || 0).toLocaleString();
+}
+
+function fmtBytes(n) {
+  var units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  var i = 0;
+  n = Number(n || 0);
+  while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+  return (i === 0 ? n : n.toFixed(1)) + ' ' + units[i];
+}
+
+function postForm(url, fields) {
+  var body = new URLSearchParams();
+  Object.keys(fields).forEach(function (k) { body.set(k, fields[k]); });
+  return fetch(url, { method: 'POST', body: body }).then(function (r) { return r.json(); });
+}
+
+// Fill every <select class="crawl-select"> with the known archives.
+function loadCrawlIDs() {
+  fetch('/api/crawl-ids').then(function (r) { return r.json(); }).then(function (d) {
+    var local = d.local_ids || [];
+    var all = d.crawl_ids || [];
+    var seen = {};
+    local.forEach(function (id) { seen[id] = true; });
+    var html = '<option value="">Latest archive</option>';
+    if (local.length) {
+      html += '<optgroup label="On this machine">' +
+        local.map(function (id) { return '<option>' + esc(id) + '</option>'; }).join('') + '</optgroup>';
+    }
+    var rest = all.filter(function (id) { return !seen[id]; });
+    if (rest.length) {
+      html += '<optgroup label="All archives">' +
+        rest.map(function (id) { return '<option>' + esc(id) + '</option>'; }).join('') + '</optgroup>';
+    }
+    document.querySelectorAll('select.crawl-select').forEach(function (sel) { sel.innerHTML = html; });
+  }).catch(function () {});
+}
+
+// Follow a job until it stops. render(job) is called on every poll.
+function followJob(id, render) {
+  var stopped = false;
+  function tick() {
+    if (stopped) return;
+    fetch('/api/job/' + id).then(function (r) { return r.json(); }).then(function (job) {
+      if (job.error && !job.state) { render({ error: job.error, state: 'failed' }); return; }
+      render(job);
+      if (job.state === 'queued' || job.state === 'running' || job.state === 'cancelling') {
+        setTimeout(tick, 2000);
+      }
+    }).catch(function () { setTimeout(tick, 5000); });
+  }
+  tick();
+  return function () { stopped = true; };
+}
+
+function jobStatusText(job) {
+  if (job.state === 'queued') return 'Waiting for a worker to pick this up.';
+  var s = 'State: ' + job.state;
+  if (job.stage) s += ', stage: ' + job.stage;
+  if (job.segments_total) s += ' (' + fmtInt(job.segments_done) + ' of ' + fmtInt(job.segments_total) + ' segments)';
+  if (job.error) s += '. ' + job.error;
+  return s;
+}
+
+function logText(job) {
+  return (job.log || []).map(function (l) {
+    return l.time + ' ' + l.level + ' ' + (l.stage ? '[' + l.stage + '] ' : '') + l.message;
+  }).join('\n');
+}
+
+function filesHTML(job) {
+  var files = job.files || [];
+  if (!files.length) return '';
+  return '<div class="status">Files</div><ul class="files">' + files.map(function (f) {
+    return '<li><a href="' + esc(f.url) + '">' + esc(f.name) + '</a> (' + fmtBytes(f.size) + ')</li>';
+  }).join('') + '</ul>';
+}
+
+function probeHTML(p) {
+  if (!p) return '';
+  var rows = [['Archive', p.crawl_id], ['Domain', p.host],
+    ['In this archive', p.in_crawl ? 'Yes' : 'No']];
+  if (p.in_crawl) {
+    rows.push(['Pages (estimate)', fmtInt(p.est_records)]);
+    if (p.cdx_records != null) rows.push(['Pages (listed)', fmtInt(p.cdx_records)]);
+    if (p.sample_url) rows.push(['Example page', p.sample_url]);
+  }
+  return '<table>' + rows.map(function (r) {
+    return '<tr><td>' + esc(r[0]) + '</td><td>' + esc(r[1]) + '</td></tr>';
+  }).join('') + '</table>';
+}
