@@ -10,7 +10,7 @@
 //	DB_HOST DB_PORT DB_USER DB_PASSWORD DB_NAME   database connection (required)
 //	COMMON_CRAWL_WEB_USER                         login user name (required)
 //	COMMON_CRAWL_WEB_PASSWORD                     login password (required)
-//	COMMON_CRAWL_WEB_ADDR                         listen address (default 127.0.0.1:8720)
+//	COMMON_CRAWL_WEB_ADDR                         listen address (default 127.0.0.1:8088)
 //	COMMON_CRAWL_WARC_DIR                         WARC root, segments under <dir>/segments (default /var/warc)
 //	COMMON_CRAWL_INDEX                            index cache root (default /var/warc/indexes)
 //	COMMON_CRAWL_API_SECRET                       fallback secret for worker control calls
@@ -98,7 +98,7 @@ func main() {
 
 	addr := os.Getenv("COMMON_CRAWL_WEB_ADDR")
 	if addr == "" {
-		addr = "127.0.0.1:8720"
+		addr = "127.0.0.1:8088"
 	}
 	srv := &http.Server{
 		Addr:              addr,
