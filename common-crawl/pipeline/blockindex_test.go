@@ -3,7 +3,7 @@
 //
 // TestBlockIndexMatchesScan uses a small synthetic file and always runs.
 // TestBlockIndexRealFile runs only when CLUSTER_IDX_SAMPLE names a real
-// cluster.idx (copy one from /var/warc/indexes/<crawl>/cluster.idx on stor1); it
+// cluster.idx (copy one from /var/warc/indexes/<crawl>/cluster.idx on the worker host); it
 // also reports the memory the parsed index holds.
 package pipeline
 

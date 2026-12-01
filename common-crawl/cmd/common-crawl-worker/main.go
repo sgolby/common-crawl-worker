@@ -18,7 +18,7 @@
 // Environment (read from the process environment, or an --env-file):
 //
 //	DB_HOST DB_PORT DB_USER DB_PASSWORD DB_NAME   database connection
-//	COMMON_CRAWL_WORKER_ID          stable instance name, e.g. sg4-worker-1
+//	COMMON_CRAWL_WORKER_ID          stable instance name, e.g. worker-1
 //	COMMON_CRAWL_API_ADDR           listen address for the control API (default :8710)
 //	COMMON_CRAWL_API_URL            how Admin should reach this worker; published to the
 //	                      worker registry. Default http://<hostname>:<port>

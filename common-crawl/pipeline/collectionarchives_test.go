@@ -1,4 +1,4 @@
-// collectionarchives_test.go - the archive selection on stor1's real list.
+// collectionarchives_test.go - the archive selection on a real list.
 package pipeline
 
 import (
@@ -7,7 +7,7 @@ import (
 )
 
 func TestSelectCollectionArchives(t *testing.T) {
-	// The 16 archives with a cluster.idx on stor1, newest first.
+	// The 16 archives with a cluster.idx on the worker host, newest first.
 	onDisk := []string{
 		"CC-MAIN-2026-39", "CC-MAIN-2026-34", "CC-MAIN-2026-30", "CC-MAIN-2026-25",
 		"CC-MAIN-2026-04", "CC-MAIN-2025-51", "CC-MAIN-2025-05", "CC-MAIN-2024-51",
