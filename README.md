@@ -1,12 +1,12 @@
 # common-crawl-worker
 
-A long-running Go worker that pulls pages out of [Common Crawl](https://commoncrawl.org/) and indexes them into Solr. Jobs are queued in MySQL; the worker claims them, downloads only the WARC byte ranges it needs, and writes documents to Solr.
+A long-running Go worker that pulls pages out of [Common Crawl](https://commoncrawl.org/) so they can be indexed or used for anything else. Jobs are queued in MySQL; the worker claims them, downloads only the WARC byte ranges it needs.
 
 ## The Problem
 
 The Common Crawl web archive is an amazing resource, but has a huge problem.
-If you want to pluck 1 page out you have go through their index website, which they admit runs on 1 PC, so best of luck that it's up.🍀
- or you have a choice of 'There is 80TB in an s3 bucket over here, good luck' or enjoy figuring out Parquet format (hint AWS Athena)
+If you want to pluck 1 page out you have go through their index website, which they admit runs on 1 PC, so best of luck that it's up.🍀<br>
+&nbsp;&nbsp; or you have a choice of 'There is 80TB in an s3 bucket over here' and/or enjoy figuring out Parquet format (hint AWS Athena)
 
 This tool fixes both those issues.
 - Less downloads
@@ -30,7 +30,7 @@ It builds, but it is still being reorganized to be a standalone project:
 - **Collection**: takes a seed URL, extracts its outlinks, finds each one across historical crawls, and imports the newest usable capture.
 - **Re-topic**: rewrites the `topic` field on documents already in Solr.
 
-Several workers, including ones on other machines, can share one queue safely. Jobs are claimed with `SELECT ... FOR UPDATE SKIP LOCKED`. Each worker also exposes a small HTTP control API (`/health`, `/status`, `/jobs/poll`, `/drain`, `/resume`, cancel and config reload).
+Multiple workers, including ones on other machines, can share one queue safely. Jobs are claimed with `SELECT ... FOR UPDATE SKIP LOCKED`. Each worker also exposes a small HTTP control API (`/health`, `/status`, `/jobs/poll`, `/drain`, `/resume`, cancel and config reload).
 
 ## File Outputs
 
