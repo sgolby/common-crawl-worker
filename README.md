@@ -9,6 +9,7 @@ If you want to pluck 1 page out you have go through their index website, which t
 &nbsp;&nbsp; or you have a choice of 'There is 80TB in an s3 bucket over here' and/or enjoy figuring out Parquet format (hint AWS Athena)
 
 This tool fixes both those issues.
+
 - Less downloads
 - picking individual pages
 - domain or page range downloads
@@ -28,7 +29,7 @@ It builds, but it is still being reorganized to be a standalone project:
 - **Import**: lists a domain's records from the CDX index, downloads the matching WARC segments, and indexes the pages.
 - **Import URL**: the same pipeline for one exact URL.
 - **Collection**: takes a seed URL, extracts its outlinks, finds each one across historical crawls, and imports the newest usable capture.
-- **Re-topic**: rewrites the `topic` field on documents already in Solr.
+  
 
 Multiple workers, including ones on other machines, can share one queue safely. Jobs are claimed with `SELECT ... FOR UPDATE SKIP LOCKED`. Each worker also exposes a small HTTP control API (`/health`, `/status`, `/jobs/poll`, `/drain`, `/resume`, cancel and config reload).
 
@@ -42,7 +43,6 @@ Multiple workers, including ones on other machines, can share one queue safely. 
 
 - Go 1.26
 - MySQL 8
-- Solr (default `http://localhost:8983`)
 - Disk space for WARC segments and CDX index data
 
 ## Setup
@@ -57,7 +57,7 @@ Multiple workers, including ones on other machines, can share one queue safely. 
    for f in sql-schemas/*.sql; do mysql -u root -p common_crawl_appbite < "$f"; done
    ```
 
-2. Copy `.env.example` to `.env` and fill it in. At minimum set `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_NAME`, `COMMON_CRAWL_WORKER_ID`, `COMMON_CRAWL_API_SECRET`, `SOLR_URL` and `SOLR_CORE`. Never commit `.env`.
+2. Copy `.env.example` to `.env` and fill it in. At minimum set `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_NAME`, `COMMON_CRAWL_WORKER_ID`, `COMMON_CRAWL_API_SECRET` Never commit `.env`.
 
 3. Build and run:
    
