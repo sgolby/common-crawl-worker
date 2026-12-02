@@ -22,6 +22,7 @@
 //	COMMON_CRAWL_API_ADDR           listen address for the control API (default :8710)
 //	COMMON_CRAWL_API_URL            how Admin should reach this worker; published to the
 //	                      worker registry. Default http://<hostname>:<port>
+//	COMMON_CRAWL_USER_AGENT         REQUIRED. Sent on every Common Crawl request; include a contact address
 //	COMMON_CRAWL_API_SECRET         shared secret required on every control API call
 //	COMMON_CRAWL_POLL_SECONDS       fallback DB poll interval (default 60)
 //	COMMON_CRAWL_HEARTBEAT_SECONDS  idle heartbeat interval (default 60)
@@ -417,8 +418,9 @@ func pipelineConfigFromEnv() (pipeline.Config, error) {
 	if cfg.WARCBaseDir == "" {
 		cfg.WARCBaseDir = "/var/warc/segments"
 	}
+	cfg.UserAgent = strings.TrimSpace(os.Getenv("COMMON_CRAWL_USER_AGENT"))
 	if cfg.UserAgent == "" {
-		cfg.UserAgent = pipeline.DefaultUserAgent
+		return cfg, fmt.Errorf("COMMON_CRAWL_USER_AGENT must be set: Common Crawl asks every client to identify itself with a contact address, e.g. YourSearchBot/1.0 (+https://example.com/bot; crawler@example.com)")
 	}
 	if cfg.URLDumpBaseDir == "" {
 		return cfg, fmt.Errorf("no CDX listing root: set COMMON_CRAWL_URL_DUMP_DIR")

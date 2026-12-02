@@ -101,7 +101,8 @@ type Config struct {
 	// shared with the standalone CLI tools so a cluster.idx is never fetched twice.
 	ClusterIdxBaseDir string
 
-	// UserAgent identifies us to Common Crawl. Keep a contact address in it.
+	// UserAgent identifies us to Common Crawl. It must carry a contact address.
+	// The worker reads it from COMMON_CRAWL_USER_AGENT and will not start without it.
 	UserAgent string
 
 	// DownloadConcurrency is how many WARC segment HTTP Range requests run in
@@ -143,7 +144,6 @@ func DefaultConfig() (Config, error) {
 		URLDumpBaseDir:    base,
 		WARCBaseDir:       "/var/warc/segments",
 		ClusterIdxBaseDir: "/var/warc/indexes",
-		UserAgent:         DefaultUserAgent,
 	}, nil
 }
 

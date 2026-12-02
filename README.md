@@ -29,7 +29,6 @@ It builds, but it is still being reorganized to be a standalone project:
 - **Import**: lists a domain's records from the CDX index, downloads the matching WARC segments, and indexes the pages.
 - **Import URL**: the same pipeline for one exact URL.
 - **Collection**: takes a seed URL, extracts its outlinks, finds each one across historical crawls, and imports the newest usable capture.
-  
 
 Multiple workers, including ones on other machines, can share one queue safely. Jobs are claimed with `SELECT ... FOR UPDATE SKIP LOCKED`. Each worker also exposes a small HTTP control API (`/health`, `/status`, `/jobs/poll`, `/drain`, `/resume`, cancel and config reload).
 
@@ -45,6 +44,14 @@ Multiple workers, including ones on other machines, can share one queue safely. 
 - MySQL 8
 - Disk space for WARC segments and CDX index data
 
+## Disk Usage
+
+- 34KB `indexes/collinfo.json` file, initial list of archives
+- 100MB per `CC-MAIN-2026-39/` for `cluster.idx` 
+- Usage then scales with website / domain size
+  - ~80KB per 1,000 pages for `page-00000.jsonl.bz2` page listing
+  - ~40MB per 1,000 pages for `warc.gz` file page archives 
+
 ## Setup
 
 1. Create a database and load the tables:
@@ -57,9 +64,11 @@ Multiple workers, including ones on other machines, can share one queue safely. 
    for f in sql-schemas/*.sql; do mysql -u root -p common_crawl_appbite < "$f"; done
    ```
 
-2. Copy `.env.example` to `.env` and fill it in. At minimum set `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_NAME`, `COMMON_CRAWL_WORKER_ID`, `COMMON_CRAWL_API_SECRET` Never commit `.env`.
+2. Copy `.env.example` to `.env` and fill it in. At minimum set `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_NAME`, `COMMON_CRAWL_WORKER_ID`, `COMMON_CRAWL_API_SECRET` 
+   Change `COMMON_CRAWL_USER_AGENT=YourSearchBot/1.0 (+https://example.com/bot; crawler@example.com` to your domain.
+   Never commit `.env`.
 
-3. Build and run:
+1. Build and run:
    
    ```
    go build -o common-crawl-worker ./common-crawl/cmd/common-crawl-worker
@@ -87,7 +96,7 @@ Use a MySQL user dedicated to the worker so its traffic can be told apart from o
 
 ## Be a good citizen
 
-Common Crawl is a free public service. Keep `COMMON_CRAWL_REQUEST_INTERVAL_MS` and `COMMON_CRAWL_DOWNLOAD_CONCURRENCY` conservative, and set a real contact address in the user-agent string in `common-crawl/pipeline/cdx.go` before you run it.
+Common Crawl is a free public service. Keep `COMMON_CRAWL_REQUEST_INTERVAL_MS` and `COMMON_CRAWL_DOWNLOAD_CONCURRENCY` conservative, and set a real contact address in the user-agent string in `COMMON_CRAWL_USER_AGENT` before you run it.
 
 ## License
 
@@ -118,3 +127,11 @@ go build -o .\bin\common-crawl-worker.exe .\common-crawl\cmd\common-crawl-worker
 ```
 go build -o .\bin\common-crawl-appbite.exe .\web
 ```
+
+## Appbite Search
+
+This open source project is spun out of Appbite Search which you can visit here
+
+<a href="https://www.appbite.com/search/"><img src="https://www.appbite.com/og-appbite-search-social-350x350.png" width="90" height="90" alt="Appbite" /></a>
+
+[Appbite Search](https://www.appbite.com/search/)

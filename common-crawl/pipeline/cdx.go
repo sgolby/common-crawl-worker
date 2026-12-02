@@ -25,11 +25,6 @@ import (
 	"time"
 )
 
-// DefaultUserAgent identifies us to Common Crawl's data server with a contact
-// address rather than Go's anonymous default, so they can get in touch instead
-// of silently rate-limiting us.
-const DefaultUserAgent = "AppbiteSearchBot/1.0 (+https://appbite.com/bot; crawler@appbite.com)"
-
 // Retry policy for CDX calls. Unchanged from the CLI tools.
 const (
 	cdxRetryAttempts = 3
@@ -92,9 +87,6 @@ func cdxGet(ctx context.Context, cfg Config, lg Logger, stage, rawURL string, ti
 	}
 	client := &http.Client{Timeout: timeout}
 	ua := cfg.UserAgent
-	if ua == "" {
-		ua = DefaultUserAgent
-	}
 
 	var lastErr error
 	for attempt := 0; attempt < cdxRetryAttempts; attempt++ {

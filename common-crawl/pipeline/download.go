@@ -167,10 +167,7 @@ func effectiveBaseURL(cfg Config) string {
 }
 
 func effectiveUserAgent(cfg Config) string {
-	if cfg.UserAgent != "" {
-		return cfg.UserAgent
-	}
-	return DefaultUserAgent
+	return cfg.UserAgent
 }
 
 // planRangeJobs groups segments from the same WARC file into coalesced rangeJobs.

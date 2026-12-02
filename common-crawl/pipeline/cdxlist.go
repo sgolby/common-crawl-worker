@@ -342,9 +342,6 @@ func rangeFetch(ctx context.Context, cfg Config, url string, offset, length int6
 	byteEnd := offset + length - 1
 	client := &http.Client{Timeout: blockFetchTimeout}
 	ua := cfg.UserAgent
-	if ua == "" {
-		ua = DefaultUserAgent
-	}
 
 	var lastErr error
 	for attempt := 0; attempt < blockMaxRetries; attempt++ {
