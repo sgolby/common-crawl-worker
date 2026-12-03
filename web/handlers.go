@@ -445,7 +445,7 @@ func (s *server) kickWorkers() {
 		rows, err := s.db.QueryContext(ctx, `
 			SELECT w.worker_id, w.api_url, COALESCE(c.api_secret, '')
 			  FROM common_crawl_worker w
-			  LEFT JOIN common_crawl_worker_config c ON c.worker_id = w.worker_id
+			  LEFT JOIN common_crawl_worker_config c ON c.worker_id = w.worker_id COLLATE utf8mb4_unicode_ci
 			 WHERE w.api_url IS NOT NULL AND w.state <> 'stopped'
 			   AND w.heartbeat_time > ?`, time.Now().UTC().Add(-10*time.Minute))
 		if err != nil {

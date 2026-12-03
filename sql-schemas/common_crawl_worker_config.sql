@@ -35,4 +35,4 @@ CREATE TABLE IF NOT EXISTS common_crawl_worker_config (
     create_time  DATETIME     NOT NULL,
     update_time  DATETIME     NOT NULL,
     PRIMARY KEY (worker_id)
-);
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

@@ -3,3 +3,4 @@
 !.env.example
 .idea/
 bin/
+windows-desktop/*.exe

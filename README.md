@@ -68,7 +68,7 @@ Multiple workers, including ones on other machines, can share one queue safely. 
    Change `COMMON_CRAWL_USER_AGENT=YourSearchBot/1.0 (+https://example.com/bot; crawler@example.com` to your domain.
    Never commit `.env`.
 
-1. Build and run:
+3. Build and run:
    
    ```
    go build -o common-crawl-worker ./common-crawl/cmd/common-crawl-worker
@@ -98,9 +98,19 @@ Use a MySQL user dedicated to the worker so its traffic can be told apart from o
 
 Common Crawl is a free public service. Keep `COMMON_CRAWL_REQUEST_INTERVAL_MS` and `COMMON_CRAWL_DOWNLOAD_CONCURRENCY` conservative, and set a real contact address in the user-agent string in `COMMON_CRAWL_USER_AGENT` before you run it.
 
-## License
 
-MIT. See [LICENSE](LICENSE).
+
+## Windows Quick Launch
+
+You can quick launch the project (once .env & mysql is set up) by just doing
+
+`cd windows-desktop`
+
+Run `.\run.ps1` 
+
+It will start the webserver & worker and open Chrome on port :8088 for you.
+
+
 
 ## Windows: "running scripts is disabled on this system"
 
@@ -135,3 +145,9 @@ This open source project is spun out of Appbite Search which you can visit here
 <a href="https://www.appbite.com/search/"><img src="https://www.appbite.com/og-appbite-search-social-350x350.png" width="90" height="90" alt="Appbite" /></a>
 
 [Appbite Search](https://www.appbite.com/search/)
+
+
+
+## License
+
+MIT. See [LICENSE](LICENSE).
