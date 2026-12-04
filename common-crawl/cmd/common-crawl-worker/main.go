@@ -262,6 +262,19 @@ func main() {
 
 	apiSrv := c.startAPI()
 
+	// Fetch the Common Crawl archive list (collinfo.json) now, so the web UI's
+	// archive dropdown is filled before the first job runs. A fresh cached copy
+	// is reused without a network call; a failure here is only logged, and the
+	// list is fetched again the first time a job needs it.
+	go func() {
+		ids, err := pipeline.CrawlIDs(ctx, c.cfg, nil)
+		if err != nil {
+			logger.Printf("startup: could not load the Common Crawl archive list: %v", err)
+			return
+		}
+		logger.Printf("startup: Common Crawl archive list has %d archive(s)", len(ids))
+	}()
+
 	var wg sync.WaitGroup
 	wg.Add(9)
 	go func() { defer wg.Done(); c.runClaimLoop(ctx) }()

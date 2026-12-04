@@ -24,10 +24,14 @@ function postForm(url, fields) {
   return fetch(url, { method: 'POST', body: body }).then(function (r) { return r.json(); });
 }
 
+// Archives cached on this machine, newest first. Filled by loadCrawlIDs().
+var localCrawlIDs = [];
+
 // Fill every <select class="crawl-select"> with the known archives.
 function loadCrawlIDs() {
   fetch('/api/crawl-ids').then(function (r) { return r.json(); }).then(function (d) {
     var local = d.local_ids || [];
+    localCrawlIDs = local;
     var all = d.crawl_ids || [];
     var seen = {};
     local.forEach(function (id) { seen[id] = true; });
@@ -41,8 +45,27 @@ function loadCrawlIDs() {
       html += '<optgroup label="All archives">' +
         rest.map(function (id) { return '<option>' + esc(id) + '</option>'; }).join('') + '</optgroup>';
     }
-    document.querySelectorAll('select.crawl-select').forEach(function (sel) { sel.innerHTML = html; });
+    var empty = !local.length && !all.length;
+    document.querySelectorAll('select.crawl-select').forEach(function (sel) {
+      sel.innerHTML = html;
+      showCrawlListHint(sel, empty);
+    });
   }).catch(function () {});
+}
+
+// showCrawlListHint puts a note under an archive dropdown while the archive
+// list has not been downloaded yet, so a new user knows what to do.
+function showCrawlListHint(sel, show) {
+  var id = sel.id + '-empty-hint';
+  var hint = document.getElementById(id);
+  if (!show) { if (hint) hint.remove(); return; }
+  if (hint) return;
+  hint = document.createElement('p');
+  hint.id = id;
+  hint.className = 'hint';
+  hint.textContent = 'No archive list yet. The worker downloads it when it starts. ' +
+    'If it is still empty, run a Probe with "Latest archive" selected, then reload this page.';
+  sel.insertAdjacentElement('afterend', hint);
 }
 
 // Follow a job until it stops. render(job) is called on every poll.
@@ -91,10 +114,10 @@ function probeHTML(p) {
     ['In this archive', p.in_crawl ? 'Yes' : 'No']];
   if (p.in_crawl) {
     rows.push(['Pages (estimate)', fmtInt(p.est_records)]);
-    if (p.cdx_records != null) rows.push(['Pages (listed)', fmtInt(p.cdx_records)]);
+    if (p.cdx_records != null) rows.push(['Pages (CDX total)', fmtInt(p.cdx_records)]);
     if (p.sample_url) rows.push(['Example page', p.sample_url]);
   }
-  return '<table>' + rows.map(function (r) {
-    return '<tr><td>' + esc(r[0]) + '</td><td>' + esc(r[1]) + '</td></tr>';
+  return '<table class="kv">' + rows.map(function (r) {
+    return '<tr><th scope="row">' + esc(r[0]) + '</th><td>' + esc(r[1]) + '</td></tr>';
   }).join('') + '</table>';
 }

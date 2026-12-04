@@ -105,7 +105,7 @@ func URLHash(rawURL string) string {
 // ClaimNextCollection claims the oldest highest-priority queued collection, or
 // returns nil with no error when the queue is empty.
 func (s *Store) ClaimNextCollection(ctx context.Context, workerID string) (*Collection, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.db.BeginTx(ctx, claimTxOptions)
 	if err != nil {
 		return nil, fmt.Errorf("collection claim: begin: %w", err)
 	}

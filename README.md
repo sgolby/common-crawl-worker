@@ -14,9 +14,13 @@ This tool fixes both those issues.
 - picking individual pages
 - domain or page range downloads
 
+## Screenshots
+
+<a href="https://www.appbite.com/apps/common-crawl/metmuseum-estimate.png"><img src="https://www.appbite.com/apps/common-crawl/metmuseum-estimate.png" width="320" height="218" alt="Probe estimate for metmuseum.org" /></a>
+
 ## Status
 
-This repository was extracted, with history, from the [Appbite Search](https://appbite.com/search) codebase.
+This repository was extracted, with history, from the <a href="https://www.appbite.com/search"><img src="https://www.appbite.com/apps/appbite-logo-square-120x120-transparent.png" width="20" height="20" alt="Appbite" align="absmiddle" /></a> [Appbite Search](https://appbite.com/search) codebase.
 It builds, but it is still being reorganized to be a standalone project:
 
 - The worker also contains some hand-off code stubs for our other collection methods.
@@ -50,7 +54,7 @@ Multiple workers, including ones on other machines, can share one queue safely. 
 - 100MB per `CC-MAIN-2026-39/` for `cluster.idx` 
 - Usage then scales with website / domain size
   - ~80KB per 1,000 pages for `page-00000.jsonl.bz2` page listing
-  - ~40MB per 1,000 pages for `warc.gz` file page archives 
+  - ~40MB per 1,000 pages for `warc.gz` file page archives (this is variable with the type of website you are collecting)
 
 ## Setup
 
@@ -98,8 +102,6 @@ Use a MySQL user dedicated to the worker so its traffic can be told apart from o
 
 Common Crawl is a free public service. Keep `COMMON_CRAWL_REQUEST_INTERVAL_MS` and `COMMON_CRAWL_DOWNLOAD_CONCURRENCY` conservative, and set a real contact address in the user-agent string in `COMMON_CRAWL_USER_AGENT` before you run it.
 
-
-
 ## Windows Quick Launch
 
 You can quick launch the project (once .env & mysql is set up) by just doing
@@ -109,8 +111,6 @@ You can quick launch the project (once .env & mysql is set up) by just doing
 Run `.\run.ps1` 
 
 It will start the webserver & worker and open Chrome on port :8088 for you.
-
-
 
 ## Windows: "running scripts is disabled on this system"
 
@@ -145,8 +145,6 @@ This open source project is spun out of Appbite Search which you can visit here
 <a href="https://www.appbite.com/search/"><img src="https://www.appbite.com/og-appbite-search-social-350x350.png" width="90" height="90" alt="Appbite" /></a>
 
 [Appbite Search](https://www.appbite.com/search/)
-
-
 
 ## License
 

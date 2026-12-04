@@ -13,7 +13,7 @@
 </nav>
 <main>
   <div class="card">
-    <h1>Is it in Common Crawl?</h1>
+    <h1>Is it in Common Crawl? <span class="h1-gap">Get Page Estimate</span></h1>
     <div class="field">
       <label for="url">Domain or URL</label>
       <input type="text" id="url" class="wide" placeholder="example.com" autocomplete="off" autofocus>
@@ -22,7 +22,7 @@
       <label for="crawl">Archive</label>
       <select id="crawl" class="crawl-select"><option value="">Latest archive</option></select>
     </div>
-    <div class="actions"><button id="go">Probe</button></div>
+    <div class="actions"><button id="go">Probe</button> <button id="go-all">Probe All on Disk</button></div>
     <p class="hint">Checks the index and estimates how many pages the domain has. Nothing is downloaded. A domain checked before answers instantly.</p>
     <div class="result" id="result"></div>
   </div>
@@ -31,10 +31,18 @@
 <script>
 var stop = null;
 var btn = document.getElementById('go');
+var btnAll = document.getElementById('go-all');
 var out = document.getElementById('result');
+var stopAll = [];
+
+function stopFollowing() {
+  if (stop) { stop(); stop = null; }
+  stopAll.forEach(function (s) { s(); });
+  stopAll = [];
+}
 
 function probe() {
-  if (stop) stop();
+  stopFollowing();
   out.innerHTML = '';
   btn.disabled = true;
   postForm('/api/probe', {
@@ -53,7 +61,69 @@ function probe() {
   }).catch(function () { out.textContent = 'The request failed.'; btn.disabled = false; });
 }
 
+// probeAllRowHTML renders one archive's row in the Probe All on Disk table.
+function probeAllRowHTML(crawl, p, status) {
+  var inCrawl = '', est = '', listed = '';
+  if (p) {
+    inCrawl = p.in_crawl ? 'Yes' : 'No';
+    if (p.in_crawl) {
+      est = fmtInt(p.est_records);
+      if (p.cdx_records != null) listed = fmtInt(p.cdx_records);
+    }
+  }
+  return '<td>' + esc(crawl) + '</td><td class="center">' + esc(inCrawl) + '</td><td class="num">' + esc(est) +
+    '</td><td class="num">' + esc(listed) + '</td><td>' + esc(status) + '</td>';
+}
+
+// probeAll probes the domain against every archive cached on this machine,
+// one /api/probe call per archive, and shows one table row per archive.
+function probeAll() {
+  stopFollowing();
+  out.innerHTML = '';
+  var crawls = localCrawlIDs.slice();
+  if (!crawls.length) { out.textContent = 'No archives are on disk on this machine.'; return; }
+
+  btn.disabled = true;
+  btnAll.disabled = true;
+  var url = document.getElementById('url').value;
+  var pending = crawls.length;
+  function finished() {
+    pending--;
+    if (pending <= 0) { btn.disabled = false; btnAll.disabled = false; }
+  }
+
+  out.innerHTML = '<table class="grid"><thead><tr><th>Archive</th><th class="center">In archive</th>' +
+    '<th class="num">Pages (estimate)</th><th class="num">Pages (CDX total)</th><th>Status</th></tr></thead><tbody>' +
+    crawls.map(function (c, i) {
+      return '<tr id="all-row-' + i + '">' + probeAllRowHTML(c, null, 'Checking') + '</tr>';
+    }).join('') + '</tbody></table>';
+
+  crawls.forEach(function (crawl, i) {
+    function setRow(p, status) {
+      var row = document.getElementById('all-row-' + i);
+      if (row) row.innerHTML = probeAllRowHTML(crawl, p, status);
+    }
+    postForm('/api/probe', { url: url, crawl: crawl }).then(function (d) {
+      if (d.error) { setRow(null, d.error); finished(); return; }
+      if (d.cached) { setRow(d.probe, 'Done (DB cache)'); finished(); return; }
+      var done = false;
+      stopAll.push(followJob(d.job_id, function (job) {
+        if (done) return;
+        if (job.state === 'queued' || job.state === 'running' || job.state === 'cancelling') {
+          setRow(null, job.state);
+          return;
+        }
+        done = true;
+        if (job.probe) setRow(job.probe, 'Done');
+        else setRow(null, job.error ? job.state + ': ' + job.error : job.state);
+        finished();
+      }));
+    }).catch(function () { setRow(null, 'The request failed.'); finished(); });
+  });
+}
+
 btn.addEventListener('click', probe);
+btnAll.addEventListener('click', probeAll);
 document.getElementById('url').addEventListener('keydown', function (e) { if (e.key === 'Enter') probe(); });
 loadCrawlIDs();
 </script>

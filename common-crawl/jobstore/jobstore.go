@@ -159,6 +159,14 @@ func (s *Store) LoadWorkerConfig(ctx context.Context, workerID string) (*WorkerC
 // any other capable worker may claim it.
 const probeGraceSeconds = "15"
 
+// claimTxOptions is used by every claim transaction. The worker's claim loops
+// wake together, and under REPEATABLE READ a FOR UPDATE scan keeps a lock on
+// every row it reads, even rows its WHERE filters out (the main loop scans
+// queued probes and drops them). A concurrent claim then SKIP LOCKs past that
+// row and the job waits for a later poll. READ COMMITTED releases the lock on
+// non-matching rows at once.
+var claimTxOptions = &sql.TxOptions{Isolation: sql.LevelReadCommitted}
+
 // claimEligibility returns the extra WHERE clause, ORDER BY prefix and args that
 // implement claim_delay_seconds, preferred_worker_id and urgent. Placeholders
 // appear in the order: where args, then order args.
@@ -202,7 +210,7 @@ func (s *Store) ClaimNext(ctx context.Context, workerID string, acceptedTypes []
 		return nil, nil
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.db.BeginTx(ctx, claimTxOptions)
 	if err != nil {
 		return nil, fmt.Errorf("claim: begin: %w", err)
 	}
@@ -295,7 +303,7 @@ func (s *Store) ClaimNext(ctx context.Context, workerID string, acceptedTypes []
 // Used by dedicated loops (e.g. the probe loop) so they never block on jobs
 // of other types.
 func (s *Store) ClaimNextOfType(ctx context.Context, workerID, jobType string, urgentOnly bool) (*Job, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.db.BeginTx(ctx, claimTxOptions)
 	if err != nil {
 		return nil, fmt.Errorf("claim: begin: %w", err)
 	}

@@ -24,6 +24,7 @@
 //	POST /jobs/{id}/cancel    stop that job now rather than at the next stage
 //	POST /drain               stop claiming, finish the current job
 //	POST /resume              undo a drain
+//	GET  /debug/goroutines    stack dump of every goroutine (diagnostics)
 package main
 
 import (
@@ -36,6 +37,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/pprof"
 	"strconv"
 	"strings"
 	"time"
@@ -108,6 +110,11 @@ func (c *worker) startAPI() *http.Server {
 	mux.HandleFunc("GET /index/search-url", c.auth(c.handleIndexSearchURL))
 	mux.HandleFunc("GET /index/check-page", c.auth(c.handleIndexCheckPage))
 	mux.HandleFunc("GET /index/archives", c.auth(c.handleIndexArchives))
+	// Full stack of every goroutine, to see where a loop is stuck.
+	mux.HandleFunc("GET /debug/goroutines", c.auth(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_ = pprof.Lookup("goroutine").WriteTo(w, 2)
+	}))
 
 	srv := &http.Server{
 		Addr:              c.apiAddr,
