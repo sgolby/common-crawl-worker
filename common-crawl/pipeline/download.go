@@ -227,7 +227,7 @@ func DownloadSegments(ctx context.Context, cfg Config, lg Logger, crawl, target 
 	}
 
 	// Disk check: abort early rather than after partially downloading.
-	if ds, err := CheckDisk(); err != nil {
+	if ds, err := CheckDisk(outDir); err != nil {
 		logf(lg, LevelWarn, StageDownload, "disk check failed: %v (continuing)", err)
 	} else if ds.Full {
 		return res, fmt.Errorf("less than %dGB free on disk (%s): %w", MinFreeGB, ds.Status, ErrDiskFull)
@@ -438,7 +438,7 @@ func DownloadSegments(ctx context.Context, cfg Config, lg Logger, crawl, target 
 		}
 
 		// Re-check disk before each big download.
-		if ds, err := CheckDisk(); err == nil && ds.Full {
+		if ds, err := CheckDisk(outDir); err == nil && ds.Full {
 			abortErr = fmt.Errorf("less than %dGB free (%s): %w", MinFreeGB, ds.Status, ErrDiskFull)
 			logf(lg, LevelError, StageDownload, "%v", abortErr)
 			break
@@ -939,7 +939,7 @@ func DownloadBatch(ctx context.Context, cfg Config, lg Logger, outDir string, se
 		return res, nil, fmt.Errorf("creating %s: %w", outDir, err)
 	}
 
-	if ds, err := CheckDisk(); err != nil {
+	if ds, err := CheckDisk(outDir); err != nil {
 		logf(lg, LevelWarn, StageDownload, "disk check failed: %v (continuing)", err)
 	} else if ds.Full {
 		return res, nil, fmt.Errorf("less than %dGB free on disk (%s): %w", MinFreeGB, ds.Status, ErrDiskFull)
@@ -1097,7 +1097,7 @@ func DownloadBatch(ctx context.Context, cfg Config, lg Logger, outDir string, se
 		if ctx.Err() != nil || abortErr != nil {
 			break
 		}
-		if ds, err := CheckDisk(); err == nil && ds.Full {
+		if ds, err := CheckDisk(outDir); err == nil && ds.Full {
 			abortErr = fmt.Errorf("less than %dGB free (%s): %w", MinFreeGB, ds.Status, ErrDiskFull)
 			logf(lg, LevelError, StageDownload, "%v", abortErr)
 			break

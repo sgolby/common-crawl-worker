@@ -323,6 +323,7 @@ func (s *server) handleJob(w http.ResponseWriter, r *http.Request) {
 	}
 	if (finished || state == "failed" || state == "cancelled") && (jobType == jobTypeImport || jobType == jobTypeImportURL) && crawl != "" {
 		out["files"] = s.listFiles(domain, crawl)
+		out["files_dir"] = filepath.Join(s.warcBase, domain, crawl)
 	}
 	writeJSON(w, out)
 }

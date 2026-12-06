@@ -110,7 +110,7 @@ button:disabled { opacity: 0.6; cursor: default; }
 .result .num { text-align: right; }
 .result .center { text-align: center; }
 .status { margin: 0.8rem 0 0.4rem; font-weight: 600; }
-.log {
+.log, .path {
   max-height: 16rem;
   overflow: auto;
   margin: 0.4rem 0 0;

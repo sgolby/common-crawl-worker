@@ -684,7 +684,7 @@ func (c *worker) runHeartbeat(ctx context.Context) {
 // A full disk blocks new jobs from being claimed; existing jobs are not cancelled.
 func (c *worker) runDiskCheck(ctx context.Context) {
 	check := func() {
-		ds, err := pipeline.CheckDisk()
+		ds, err := pipeline.CheckDisk(c.cfg.WARCBaseDir)
 		if err != nil {
 			c.logger.Printf("disk check: %v", err)
 			return

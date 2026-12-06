@@ -116,7 +116,7 @@ function logText(job) {
 function filesHTML(job) {
   var files = job.files || [];
   if (!files.length) return '';
-  return '<div class="status">Files</div><ul class="files">' + files.map(function (f) {
+  return '<div class="status">Files</div><div class="path">Path: ' + esc(job.files_dir) + '</div><ul class="files">' + files.map(function (f) {
     return '<li><a href="' + esc(f.url) + '">' + esc(f.name) + '</a> (' + fmtBytes(f.size) + ')</li>';
   }).join('') + '</ul>';
 }
