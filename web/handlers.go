@@ -316,7 +316,7 @@ func (s *server) handleJob(w http.ResponseWriter, r *http.Request) {
 	}
 
 	finished := state == "done"
-	if finished && jobType == jobTypeProbe && crawl != "" {
+	if finished && (jobType == jobTypeProbe || jobType == jobTypeCDXVerify) && crawl != "" {
 		if p, found, err := s.probeFromCache(ctx, crawl, domain); err == nil && found {
 			out["probe"] = p
 		}

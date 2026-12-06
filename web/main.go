@@ -1,9 +1,9 @@
 // web/main.go - common-crawl-appbite: a small web UI for the Common Crawl worker.
 //
-// Two pages: probe a domain (is it in Common Crawl, roughly how big) and collect
-// (download a domain's WARC files, or one page's WARC record). The UI only writes
-// job rows and reads status; the worker (common-crawl/cmd/common-crawl-worker)
-// does the work.
+// Three pages: page totals (is a domain in Common Crawl, roughly how big, and its
+// CDX record count), collect (download a domain's WARC files, or one page's WARC
+// record), and reports. The UI only writes job rows and reads status; the worker
+// (common-crawl/cmd/common-crawl-worker) does the work.
 //
 // Environment (from the process environment, or an .env file via -env-file):
 //
@@ -124,20 +124,28 @@ func main() {
 func (s *server) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, "/admin/servers/common-crawl-probe", http.StatusFound)
+		http.Redirect(w, r, "/admin/servers/common-crawl-page-totals", http.StatusFound)
 	})
-	mux.HandleFunc("GET /admin/servers/common-crawl-probe", s.page("static/probe.html"))
+	mux.HandleFunc("GET /admin/servers/common-crawl-page-totals", s.page("static/page-totals.html"))
 	mux.HandleFunc("GET /admin/servers/common-crawl-collect", s.page("static/collect.html"))
+	mux.HandleFunc("GET /admin/servers/common-crawl-jobs", s.page("static/jobs.html"))
 	mux.Handle("GET /static/", http.FileServerFS(staticFS))
 
-	mux.HandleFunc("POST /api/probe", s.handleProbe)
+	mux.HandleFunc("POST /api/page-estimate", s.handleProbe)
+	mux.HandleFunc("POST /api/cdx-total", s.handleCDXTotal)
 	mux.HandleFunc("POST /api/collect-domain", s.handleCollectDomain)
 	mux.HandleFunc("POST /api/collect-url", s.handleCollectURL)
 	mux.HandleFunc("GET /api/job/{id}", s.handleJob)
+	mux.HandleFunc("POST /api/job/{id}/cancel", s.handleCancelJob)
+	mux.HandleFunc("POST /api/job/{id}/requeue", s.handleRequeueJob)
+	mux.HandleFunc("GET /api/page-totals", s.handlePageTotals)
+	mux.HandleFunc("GET /api/downloads", s.handleDownloads)
 	mux.HandleFunc("GET /api/crawl-ids", s.handleCrawlIDs)
 	mux.HandleFunc("GET /download/{host}/{crawl}/{name}", s.handleDownload)
 
-	return s.requireAuth(mux)
+	// Basic auth is sent by the browser automatically, so POSTs started by another
+	// web site are rejected here.
+	return http.NewCrossOriginProtection().Handler(s.requireAuth(mux))
 }
 
 // requireAuth wraps every route in HTTP basic auth.

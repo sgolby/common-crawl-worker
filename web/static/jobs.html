@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Common Crawl Reports</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<nav>
+  <a href="/admin/servers/common-crawl-page-totals">Page Totals</a>
+  <a href="/admin/servers/common-crawl-collect">Collect</a>
+  <a class="current" href="/admin/servers/common-crawl-jobs">Reports</a>
+</nav>
+<main>
+  <div class="bar">
+    <label for="f-domain">Domain</label>
+    <input type="text" id="f-domain" placeholder="example.com" autocomplete="off">
+    <select id="f-crawl" class="crawl-filter" aria-label="Archive"><option value="">Any archive</option></select>
+    <button id="prev" disabled>&#8592; Prev</button>
+    <span id="range"></span>
+    <button id="next" disabled>Next &#8594;</button>
+    <button id="refresh">Refresh</button>
+  </div>
+
+  <div class="card follow" id="follow" hidden>
+    <div class="follow-head"><strong id="follow-title"></strong><button id="follow-close">Close</button></div>
+    <div class="result">
+      <div class="status" id="follow-status"></div>
+      <pre class="log" id="follow-log"></pre>
+      <div id="follow-found"></div>
+    </div>
+  </div>
+
+  <div class="tabs">
+    <button class="tab" data-tab="totals">Page Totals</button>
+    <button class="tab" data-tab="downloads">WARC Downloads</button>
+  </div>
+  <div class="report" id="report"></div>
+</main>
+<script src="/static/app.js"></script>
+<script src="/static/jobs.js"></script>
+</body>
+</html>

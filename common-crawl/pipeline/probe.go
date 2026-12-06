@@ -53,7 +53,7 @@ func Probe(ctx context.Context, cfg Config, lg Logger, crawl, target string) (Pr
 
 	res := ProbeResult{CrawlID: crawl, Host: host}
 
-	logf(lg, LevelInfo, StageProbe, "probing %s in %s", host, crawl)
+	logf(lg, LevelInfo, StageProbe, "estimating pages for %s in %s", host, crawl)
 
 	base := fmt.Sprintf("%s/cc-index/collections/%s/indexes", commonCrawlDataURL, crawl)
 	clusterPath, err := ensureClusterIdx(ctx, cfg, lg, crawl, base)

@@ -16,7 +16,7 @@ This tool fixes both those issues.
 
 ## Screenshots
 
-<a href="https://www.appbite.com/apps/common-crawl/metmuseum-estimate.png"><img src="https://www.appbite.com/apps/common-crawl/metmuseum-estimate.png" width="320" height="218" alt="Probe estimate for metmuseum.org" /></a>
+<a href="https://www.appbite.com/apps/common-crawl/metmuseum-estimate.png"><img src="https://www.appbite.com/apps/common-crawl/metmuseum-estimate.png" width="320" height="218" alt="Page estimate for metmuseum.org" /></a>
 
 ## Status
 
@@ -24,12 +24,13 @@ This repository was extracted, with history, from the <a href="https://www.appbi
 It builds, but it is still being reorganized to be a standalone project:
 
 - The worker also contains some hand-off code stubs for our other collection methods.
-- The admin web UI (job queue, probe, collections) is a work in progress.
+- The admin web UI (job queue, page totals, collections) is a work in progress.
 - Table and variable names may change before a first release.
 
 ## What it does
 
-- **Probe**: checks whether a domain exists in a given crawl and estimates its page count, without downloading anything. Results are cached in `common_crawl_probe_cache`.
+- **Page estimate**: checks whether a domain exists in a given crawl and estimates its page count, without downloading any pages. Results are cached in `common_crawl_probe_cache`.
+- **CDX total**: counts the domain's actual page records from the CDX index. It takes longer than an estimate and downloads no WARC files.
 - **Import**: lists a domain's records from the CDX index, downloads the matching WARC segments, and indexes the pages.
 - **Import URL**: the same pipeline for one exact URL.
 - **Collection**: takes a seed URL, extracts its outlinks, finds each one across historical crawls, and imports the newest usable capture.

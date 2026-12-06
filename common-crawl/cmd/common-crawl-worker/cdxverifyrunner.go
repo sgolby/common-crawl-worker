@@ -76,12 +76,12 @@ func (c *worker) runCDXVerifyJobTracked(ctx context.Context, job *jobstore.Job) 
 
 	c.logger.Printf("cdx_verify loop job %d: %s", job.ID, job.Domain)
 	lg := c.jobLogger(jobCtx, job.ID)
-	lg.Log(pipeline.LevelInfo, "", fmt.Sprintf("starting %s for %s on %s", job.JobType, job.Domain, c.workerID))
+	lg.Log(pipeline.LevelInfo, "", fmt.Sprintf("starting %s for %s on %s", jobTypeLabel(job.JobType), job.Domain, c.workerID))
 
 	summary, err := c.runCDXVerifyJob(jobCtx, job, lg)
 
 	if errors.Is(err, context.Canceled) || jobCtx.Err() != nil {
-		lg.Log(pipeline.LevelWarn, "", "cdx_verify job cancelled")
+		lg.Log(pipeline.LevelWarn, "", "CDX total job cancelled")
 		if merr := c.store.MarkCancelled(context.Background(), job.ID); merr != nil {
 			c.logger.Printf("cdx_verify job %d: could not mark cancelled: %v", job.ID, merr)
 		}

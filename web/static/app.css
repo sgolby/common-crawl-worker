@@ -122,6 +122,35 @@ button:disabled { opacity: 0.6; cursor: default; }
   word-break: break-word;
 }
 .files { margin: 0.4rem 0 0; padding-left: 1.2rem; }
+ul.hint { margin: 0.3rem 0 0; padding-left: 1.2rem; }
+/* Reports page: filter bar, followed job, tabs and full width tables. */
+[hidden] { display: none !important; }
+.bar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem; margin-bottom: 1rem; }
+.follow { max-width: none; }
+.follow-head { display: flex; justify-content: space-between; align-items: center; gap: 1rem; }
+.tabs { display: flex; gap: 0.25rem; }
+.tab {
+  border-radius: 0.5rem 0.5rem 0 0;
+  background: var(--line);
+  color: var(--text);
+}
+.tab.active { background: var(--accent); color: var(--accent-text); }
+.report {
+  overflow-x: auto;
+  padding: 0 0.5rem;
+  background: var(--card);
+  border: 1px solid var(--line);
+}
+.report table { width: 100%; border-collapse: collapse; font-size: 0.9rem; font-variant-numeric: tabular-nums; }
+.report th, .report td { padding: 0.35rem 0.6rem; border-bottom: 1px solid var(--line); text-align: left; }
+.report th { color: var(--muted); white-space: nowrap; }
+.report td { white-space: nowrap; }
+.report td.target { white-space: normal; word-break: break-all; min-width: 14rem; }
+.report .num { text-align: right; }
+.report a { color: var(--accent); }
+.report .error-row td { white-space: normal; color: var(--muted); }
+button.small { padding: 0.15rem 0.6rem; margin-right: 0.4rem; font-size: 0.85rem; }
+input.segs { width: 5rem; padding: 0.1rem 0.4rem; font-size: 0.85rem; }
 @media (max-width: 40rem) {
   .field { flex-direction: column; align-items: flex-start; gap: 0.2rem; }
   .field label { width: auto; }

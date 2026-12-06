@@ -709,7 +709,7 @@ func (s *Store) WriteProbeCache(ctx context.Context, row ProbeCacheRow) error {
 		nullIfEmpty(row.SampleURL), nullIfEmpty(row.SampleStatus), nullIfEmpty(row.SampleTimestamp),
 		row.ProbeTime, now, key)
 	if err != nil {
-		return fmt.Errorf("probe cache: update: %w", err)
+		return fmt.Errorf("page totals cache: update: %w", err)
 	}
 	if n, _ := res.RowsAffected(); n > 0 {
 		return nil
@@ -724,7 +724,7 @@ func (s *Store) WriteProbeCache(ctx context.Context, row ProbeCacheRow) error {
 		row.EstRecords, nullIfEmpty(row.SampleURL), nullIfEmpty(row.SampleStatus),
 		nullIfEmpty(row.SampleTimestamp), row.ProbeTime, now, now)
 	if err != nil {
-		return fmt.Errorf("probe cache: insert: %w", err)
+		return fmt.Errorf("page totals cache: insert: %w", err)
 	}
 	return nil
 }
@@ -739,7 +739,7 @@ func (s *Store) UpdateProbeCacheCDXRecords(ctx context.Context, crawlID, host st
 		 WHERE probe_key = ?`,
 		n, time.Now(), key)
 	if err != nil {
-		return fmt.Errorf("probe cache: set cdx_records: %w", err)
+		return fmt.Errorf("page totals cache: set cdx_records: %w", err)
 	}
 	return nil
 }
@@ -754,7 +754,7 @@ func (s *Store) MarkProbeCacheNotInCrawl(ctx context.Context, crawlID, host stri
 		 WHERE probe_key = ?`,
 		time.Now(), key)
 	if err != nil {
-		return fmt.Errorf("probe cache: mark not-in-crawl: %w", err)
+		return fmt.Errorf("page totals cache: mark not-in-crawl: %w", err)
 	}
 	return nil
 }

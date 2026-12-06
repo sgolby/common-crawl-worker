@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Page Totals</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<nav>
+  <a class="current" href="/admin/servers/common-crawl-page-totals">Page Totals</a>
+  <a href="/admin/servers/common-crawl-collect">Collect</a>
+  <a href="/admin/servers/common-crawl-jobs">Reports</a>
+</nav>
+<main>
+  <div class="card">
+    <h1>Is it in Common Crawl? <span class="h1-gap">Get Page Estimate</span></h1>
+    <div class="field">
+      <label for="url">Domain or URL</label>
+      <input type="text" id="url" class="wide" placeholder="example.com" autocomplete="off" autofocus>
+    </div>
+    <div class="field">
+      <label for="crawl">Archive</label>
+      <select id="crawl" class="crawl-select"><option value="">Latest archive</option></select>
+    </div>
+    <div class="actions"><button id="go">Get Page Estimate</button> <button id="go-all">Estimate from All on Disk</button></div>
+    <p class="hint">Checks the index and estimates how many pages the domain has. No pages are downloaded. A domain checked before answers instantly.</p>
+    <div class="result" id="result"></div>
+  </div>
+
+  <div class="card">
+    <h1>Get Page CDX totals</h1>
+    <div class="field">
+      <label for="cdx-url">Domain or URL</label>
+      <input type="text" id="cdx-url" class="wide" placeholder="example.com" autocomplete="off">
+    </div>
+    <div class="field">
+      <label for="cdx-crawl">Archive</label>
+      <select id="cdx-crawl" class="crawl-select"><option value="">Latest archive</option></select>
+    </div>
+    <div class="actions"><button id="cdx-go">Get Page CDX totals</button> <button id="cdx-go-all">Get Page CDX totals - All on Disk</button></div>
+    <p class="hint">Counts the domain's actual page records. This takes longer than an estimate, much longer for a large domain. It downloads:</p>
+    <ul class="hint">
+      <li>The archive's block index (<code>cluster.idx</code>, about 100 to 150 MB), only if it is not on disk yet.</li>
+      <li>One index block for about every 3,000 records the domain has.</li>
+    </ul>
+    <p class="hint">The page listing is saved to disk (about 80 KB per 1,000 pages). No WARC files are downloaded. The total counts HTML, RSS and Atom pages that returned status 200, so it can differ from the estimate.</p>
+    <div class="result" id="cdx-result"></div>
+  </div>
+</main>
+<script src="/static/app.js"></script>
+<script>
+var stop = null;
+var btn = document.getElementById('go');
+var btnAll = document.getElementById('go-all');
+var out = document.getElementById('result');
+var stopAll = [];
+
+function stopFollowing() {
+  if (stop) { stop(); stop = null; }
+  stopAll.forEach(function (s) { s(); });
+  stopAll = [];
+}
+
+function probe() {
+  stopFollowing();
+  out.innerHTML = '';
+  btn.disabled = true;
+  postForm('/api/page-estimate', {
+    url: document.getElementById('url').value,
+    crawl: document.getElementById('crawl').value
+  }).then(function (d) {
+    if (d.error) { out.textContent = d.error; btn.disabled = false; return; }
+    if (d.cached) { out.innerHTML = probeHTML(d.probe); btn.disabled = false; return; }
+    out.innerHTML = '<div class="status" id="status"></div><pre class="log" id="log"></pre><div id="found"></div>';
+    stop = followJob(d.job_id, function (job) {
+      document.getElementById('status').textContent = jobStatusText(job);
+      document.getElementById('log').textContent = logText(job);
+      if (job.probe) document.getElementById('found').innerHTML = probeHTML(job.probe);
+      if (!isActive(job.state)) btn.disabled = false;
+    });
+  }).catch(function () { out.textContent = 'The request failed.'; btn.disabled = false; });
+}
+
+// probeAllRowHTML renders one archive's row in an All on Disk table.
+function probeAllRowHTML(crawl, p, status) {
+  var inCrawl = '', est = '', listed = '';
+  if (p) {
+    inCrawl = p.in_crawl ? 'Yes' : 'No';
+    if (p.in_crawl) {
+      est = fmtInt(p.est_records);
+      if (p.cdx_records != null) listed = fmtInt(p.cdx_records);
+    }
+  }
+  return '<td>' + esc(crawl) + '</td><td class="center">' + esc(inCrawl) + '</td><td class="num">' + esc(est) +
+    '</td><td class="num">' + esc(listed) + '</td><td>' + esc(status) + '</td>';
+}
+
+// allOnDisk asks endpoint about the domain for every archive cached on this
+// machine, one call per archive, and shows one table row per archive in out.
+// The buttons stay disabled until every archive has answered. Functions that
+// stop the job polling are added to stops.
+function allOnDisk(endpoint, url, out, buttons, stops) {
+  out.innerHTML = '';
+  var crawls = localCrawlIDs.slice();
+  if (!crawls.length) { out.textContent = 'No archives are on disk on this machine.'; return; }
+
+  function disable(on) { buttons.forEach(function (b) { b.disabled = on; }); }
+  disable(true);
+  var pending = crawls.length;
+  function finished() {
+    pending--;
+    if (pending <= 0) disable(false);
+  }
+
+  out.innerHTML = '<table class="grid"><thead><tr><th>Archive</th><th class="center">In archive</th>' +
+    '<th class="num">Pages (estimate)</th><th class="num">Pages (CDX total)</th><th>Status</th></tr></thead><tbody>' +
+    crawls.map(function (c) {
+      return '<tr>' + probeAllRowHTML(c, null, 'Checking') + '</tr>';
+    }).join('') + '</tbody></table><div></div>';
+  var rows = out.querySelectorAll('tbody tr');
+  var note = out.lastElementChild;
+  var results = [];
+
+  crawls.forEach(function (crawl, i) {
+    function setRow(p, status) {
+      rows[i].innerHTML = probeAllRowHTML(crawl, p, status);
+      results[i] = p;
+      note.innerHTML = estimateNote(results);
+    }
+    postForm(endpoint, { url: url, crawl: crawl }).then(function (d) {
+      if (d.error) { setRow(null, d.error); finished(); return; }
+      if (d.cached) { setRow(d.probe, 'Done (DB cache)'); finished(); return; }
+      var done = false;
+      stops.push(followJob(d.job_id, function (job) {
+        if (done) return;
+        if (isActive(job.state)) {
+          setRow(null, job.state);
+          return;
+        }
+        done = true;
+        if (job.probe) setRow(job.probe, 'Done');
+        else setRow(null, job.error ? job.state + ': ' + job.error : job.state);
+        finished();
+      }));
+    }).catch(function () { setRow(null, 'The request failed.'); finished(); });
+  });
+}
+
+function probeAll() {
+  stopFollowing();
+  allOnDisk('/api/page-estimate', document.getElementById('url').value, out, [btn, btnAll], stopAll);
+}
+
+// cdxTotal asks for the domain's CDX record count and follows the job.
+var cdxBtn = document.getElementById('cdx-go');
+var cdxOut = document.getElementById('cdx-result');
+var cdxBtnAll = document.getElementById('cdx-go-all');
+var stopCDX = null;
+var stopCDXAll = [];
+
+function stopFollowingCDX() {
+  if (stopCDX) { stopCDX(); stopCDX = null; }
+  stopCDXAll.forEach(function (s) { s(); });
+  stopCDXAll = [];
+}
+
+function cdxTotal() {
+  if (cdxBtn.disabled) return;
+  stopFollowingCDX();
+  cdxOut.innerHTML = '';
+  cdxBtn.disabled = true;
+  postForm('/api/cdx-total', {
+    url: document.getElementById('cdx-url').value,
+    crawl: document.getElementById('cdx-crawl').value
+  }).then(function (d) {
+    if (d.error) { cdxOut.textContent = d.error; cdxBtn.disabled = false; return; }
+    if (d.cached) { cdxOut.innerHTML = probeHTML(d.probe); cdxBtn.disabled = false; return; }
+    cdxOut.innerHTML = '<div class="status"></div><pre class="log"></pre><div class="found"></div>';
+    stopCDX = followJob(d.job_id, function (job) {
+      cdxOut.querySelector('.status').textContent = jobStatusText(job);
+      cdxOut.querySelector('.log').textContent = logText(job);
+      if (job.probe) cdxOut.querySelector('.found').innerHTML = probeHTML(job.probe);
+      if (!isActive(job.state)) cdxBtn.disabled = false;
+    });
+  }).catch(function () { cdxOut.textContent = 'The request failed.'; cdxBtn.disabled = false; });
+}
+
+function cdxTotalAll() {
+  stopFollowingCDX();
+  allOnDisk('/api/cdx-total', document.getElementById('cdx-url').value, cdxOut, [cdxBtn, cdxBtnAll], stopCDXAll);
+}
+
+cdxBtn.addEventListener('click', cdxTotal);
+cdxBtnAll.addEventListener('click', cdxTotalAll);
+document.getElementById('cdx-url').addEventListener('keydown', function (e) { if (e.key === 'Enter') cdxTotal(); });
+btn.addEventListener('click', probe);
+btnAll.addEventListener('click', probeAll);
+document.getElementById('url').addEventListener('keydown', function (e) { if (e.key === 'Enter') probe(); });
+loadCrawlIDs();
+</script>
+</body>
+</html>

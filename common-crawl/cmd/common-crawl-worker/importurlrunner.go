@@ -81,7 +81,7 @@ func (c *worker) runImportURLJobTracked(ctx context.Context, job *jobstore.Job) 
 
 	c.logger.Printf("import_url loop job %d: %s", job.ID, job.URL)
 	lg := c.jobLogger(jobCtx, job.ID)
-	lg.Log(pipeline.LevelInfo, "", fmt.Sprintf("starting %s for %s on %s", job.JobType, job.Domain, c.workerID))
+	lg.Log(pipeline.LevelInfo, "", fmt.Sprintf("starting %s for %s on %s", jobTypeLabel(job.JobType), job.Domain, c.workerID))
 
 	summary, err := c.runImportURLJob(jobCtx, job, lg)
 

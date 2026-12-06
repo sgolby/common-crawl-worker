@@ -8,8 +8,9 @@
 </head>
 <body>
 <nav>
-  <a href="/admin/servers/common-crawl-probe">Probe</a>
+  <a href="/admin/servers/common-crawl-page-totals">Page Totals</a>
   <a class="current" href="/admin/servers/common-crawl-collect">Collect</a>
+  <a href="/admin/servers/common-crawl-jobs">Reports</a>
 </nav>
 <main>
   <div class="card">
@@ -63,7 +64,7 @@ function wire(btnID, outID, endpoint, collect) {
         out.querySelector('.status').textContent = jobStatusText(job);
         out.querySelector('.log').textContent = logText(job);
         out.querySelector('.found').innerHTML = filesHTML(job);
-        if (job.state !== 'queued' && job.state !== 'running' && job.state !== 'cancelling') btn.disabled = false;
+        if (!isActive(job.state)) btn.disabled = false;
       });
     }).catch(function () { out.textContent = 'The request failed.'; btn.disabled = false; });
   }

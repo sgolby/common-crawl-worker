@@ -66,7 +66,7 @@ func (c *worker) runJob(ctx context.Context, job *jobstore.Job) error {
 		return pipeline.ErrDiskFull
 	}
 
-	lg.Log(pipeline.LevelInfo, "", fmt.Sprintf("starting %s for %s on %s", job.JobType, job.Domain, c.workerID))
+	lg.Log(pipeline.LevelInfo, "", fmt.Sprintf("starting %s for %s on %s", jobTypeLabel(job.JobType), job.Domain, c.workerID))
 
 	var (
 		summary string
@@ -192,7 +192,7 @@ func (c *worker) runProbeJobTracked(ctx context.Context, job *jobstore.Job) {
 
 	c.logger.Printf("probe loop job %d: %s %s", job.ID, job.JobType, job.Domain)
 	lg := c.jobLogger(jobCtx, job.ID)
-	lg.Log(pipeline.LevelInfo, "", fmt.Sprintf("starting %s for %s on %s", job.JobType, job.Domain, c.workerID))
+	lg.Log(pipeline.LevelInfo, "", fmt.Sprintf("starting %s for %s on %s", jobTypeLabel(job.JobType), job.Domain, c.workerID))
 
 	var summary string
 	var err error
@@ -204,7 +204,7 @@ func (c *worker) runProbeJobTracked(ctx context.Context, job *jobstore.Job) {
 	}
 
 	if errors.Is(err, context.Canceled) || jobCtx.Err() != nil {
-		lg.Log(pipeline.LevelWarn, "", "probe job cancelled")
+		lg.Log(pipeline.LevelWarn, "", "job cancelled")
 		if merr := c.store.MarkCancelled(context.Background(), job.ID); merr != nil {
 			c.logger.Printf("probe job %d: could not mark cancelled: %v", job.ID, merr)
 		}
@@ -234,6 +234,17 @@ func (c *worker) runProbeJobTracked(ctx context.Context, job *jobstore.Job) {
 // ---------------------------------------------------------------------------
 // Job types
 // ---------------------------------------------------------------------------
+
+// jobTypeLabel is the name of a job type as written in the job log.
+func jobTypeLabel(jobType string) string {
+	switch jobType {
+	case jobstore.TypeProbe:
+		return "page estimate"
+	case jobstore.TypeCDXVerify:
+		return "CDX total"
+	}
+	return jobType
+}
 
 // runProbeJob answers "is this domain in Common Crawl, and roughly how big".
 // The result is written to the probe cache, so the Admin interface can answer
@@ -294,7 +305,7 @@ func (c *worker) probeAndCache(ctx context.Context, job *jobstore.Job, lg pipeli
 	}); err != nil {
 		// The answer is already in the job row; a cache write failure costs
 		// speed next time, not correctness now.
-		lg.Log(pipeline.LevelWarn, pipeline.StageProbe, "could not cache the probe result: "+err.Error())
+		lg.Log(pipeline.LevelWarn, pipeline.StageProbe, "could not cache the page estimate: "+err.Error())
 	}
 
 	if !res.InCrawl {
@@ -338,7 +349,7 @@ func (c *worker) runImportJob(ctx context.Context, job *jobstore.Job, lg pipelin
 	if records == 0 {
 		lg.Log(pipeline.LevelWarn, pipeline.StageCDXList, "no HTML pages found in CDX listing for "+job.Domain+" — domain may not be in this crawl")
 		if err := c.store.MarkProbeCacheNotInCrawl(ctx, crawl, job.Domain); err != nil {
-			lg.Log(pipeline.LevelWarn, pipeline.StageCDXList, "could not update probe cache in_crawl: "+err.Error())
+			lg.Log(pipeline.LevelWarn, pipeline.StageCDXList, "could not update page totals cache in_crawl: "+err.Error())
 		}
 		return fmt.Sprintf("%s: 0 records in CDX", job.Domain), nil
 	}
@@ -451,7 +462,7 @@ func (c *worker) runImportJob(ctx context.Context, job *jobstore.Job, lg pipelin
 		dlSpeed = fmt.Sprintf("%d segments (skipped/cached)", len(existing))
 	}
 	lg.Log(pipeline.LevelInfo, "", fmt.Sprintf(
-		"=== summary: probe %s | cdx_list %s | download %s (%s) | total %s ===",
+		"=== summary: estimate %s | cdx_list %s | download %s (%s) | total %s ===",
 		pipeline.FormatDuration(probeElapsed),
 		pipeline.FormatDuration(cdxElapsed),
 		pipeline.FormatDuration(dlTotalElapsed),
@@ -497,13 +508,13 @@ func (c *worker) runCDXVerifyJob(ctx context.Context, job *jobstore.Job, lg pipe
 		lg.Log(pipeline.LevelWarn, pipeline.StageZeroPages, "no HTML pages found in CDX listing for "+job.Domain+" — marking not in crawl")
 		c.setStage(ctx, job.ID, pipeline.StageZeroPages)
 		if err := c.store.MarkProbeCacheNotInCrawl(ctx, crawl, job.Domain); err != nil {
-			lg.Log(pipeline.LevelWarn, pipeline.StageZeroPages, "could not update probe cache in_crawl: "+err.Error())
+			lg.Log(pipeline.LevelWarn, pipeline.StageZeroPages, "could not update page totals cache in_crawl: "+err.Error())
 		}
 		return fmt.Sprintf("%s in %s: 0 records", job.Domain, crawl), nil
 	}
 
 	if err := c.store.UpdateProbeCacheCDXRecords(ctx, crawl, job.Domain, n); err != nil {
-		lg.Log(pipeline.LevelWarn, pipeline.StageCDXList, "could not update probe cache cdx_records: "+err.Error())
+		lg.Log(pipeline.LevelWarn, pipeline.StageCDXList, "could not update page totals cache cdx_records: "+err.Error())
 	}
 	return fmt.Sprintf("%s in %s: %d block(s), %d record(s)", job.Domain, crawl, probeRes.Blocks, records), nil
 }
