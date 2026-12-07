@@ -16,7 +16,7 @@ This tool fixes both those issues.
 
 ## Screenshots
 
-<a href="https://www.appbite.com/apps/common-crawl/metmuseum-estimate.png"><img src="https://www.appbite.com/apps/common-crawl/metmuseum-estimate.png" width="320" height="218" alt="Page estimate for metmuseum.org" /></a>
+<a href="https://www.appbite.com/apps/common-crawl/metmuseum-estimate.png"><img src="https://www.appbite.com/apps/common-crawl/metmuseum-estimate.png" width="320" height="218" alt="Page estimate for metmuseum.org" /></a> &nbsp;&nbsp;<a href="https://www.appbite.com/apps/common-crawl/reporting-overview.png"><img src="https://www.appbite.com/apps/common-crawl/reporting-overview.png" width="348" height="218" alt="Reporting overview" /></a>
 
 ## Status
 
