@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Common Crawl Gathers</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<nav>
+  <a href="/admin/servers/common-crawl-page-totals">Page Totals</a>
+  <a href="/admin/servers/common-crawl-collect">Collect</a>
+  <a class="current" href="/admin/servers/common-crawl-gathers">Gathers</a>
+  <a href="/admin/servers/common-crawl-jobs">Reports</a>
+</nav>
+<main>
+  <div class="bar">
+    <input type="text" id="g-q" placeholder="Seed URL, domain or batch" autocomplete="off">
+    <select id="g-view" aria-label="View">
+      <option value="default">Active, failed and recent</option>
+      <option value="active">Active only</option>
+      <option value="failed">Failed only</option>
+      <option value="done">Finished</option>
+      <option value="all">Everything</option>
+    </select>
+    <label for="g-days">Recent means last</label>
+    <input type="number" id="g-days" value="2" min="1" max="365" class="narrow" autocomplete="off">
+    <span>days</span>
+    <button id="g-search">Search</button>
+    <a href="/admin/servers/common-crawl-collect">Queue a Gather</a>
+  </div>
+  <div class="stats" id="g-counts"></div>
+  <div class="report" id="g-list"><p class="hint">Loading...</p></div>
+  <div class="pager">
+    <button id="g-prev" disabled>&#8592; Prev</button>
+    <span id="g-range"></span>
+    <button id="g-next" disabled>Next &#8594;</button>
+  </div>
+</main>
+<script src="/static/app.js"></script>
+<script src="/static/gather.js"></script>
+<script>gatherListInit();</script>
+</body>
+</html>

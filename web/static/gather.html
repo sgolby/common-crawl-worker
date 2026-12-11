@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Common Crawl Gather</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<nav>
+  <a href="/admin/servers/common-crawl-page-totals">Page Totals</a>
+  <a href="/admin/servers/common-crawl-collect">Collect</a>
+  <a class="current" href="/admin/servers/common-crawl-gathers">Gathers</a>
+  <a href="/admin/servers/common-crawl-jobs">Reports</a>
+</nav>
+<main>
+  <p><a href="/admin/servers/common-crawl-gathers">&#8592; All Gathers</a></p>
+  <div class="card gather-page">
+    <h1 id="d-title">Gather</h1>
+    <div class="status" id="d-state"></div>
+    <div class="stats" id="d-stats"></div>
+    <div class="actions" id="d-actions"></div>
+  </div>
+  <div class="card gather-page">
+    <h1>Archives</h1>
+    <div class="report" id="d-archives"></div>
+  </div>
+  <div class="card gather-page">
+    <h1>Log</h1>
+    <pre class="log" id="d-log"></pre>
+  </div>
+  <div class="card gather-page">
+    <h1>URL results</h1>
+    <div class="bar">
+      <select id="d-outcome" aria-label="Outcome">
+        <option value="">All</option>
+        <option value="failures">Failures</option>
+        <option value="fetched">Fetched</option>
+        <option value="resolved">Resolved</option>
+        <option value="not_in_cc">Not in Common Crawl</option>
+        <option value="redirect">Redirect (skipped)</option>
+        <option value="gone">Gone (skipped)</option>
+        <option value="duplicate">Unchanged (skipped)</option>
+        <option value="fetch_failed">Fetch failed</option>
+        <option value="pending">Pending</option>
+      </select>
+      <button id="d-prev" disabled>&#8592; Prev</button>
+      <span id="d-range"></span>
+      <button id="d-next" disabled>Next &#8594;</button>
+    </div>
+    <div class="report" id="d-urls"></div>
+  </div>
+</main>
+<script src="/static/app.js"></script>
+<script src="/static/gather.js"></script>
+<script>gatherDetailInit();</script>
+</body>
+</html>

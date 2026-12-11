@@ -155,3 +155,12 @@ input.segs { width: 5rem; padding: 0.1rem 0.4rem; font-size: 0.85rem; }
   .field { flex-direction: column; align-items: flex-start; gap: 0.2rem; }
   .field label { width: auto; }
 }
+/* Gathers: list, detail and the scope dropdown on the Collect page. */
+select.wide-select { width: 24rem; }
+.ok { color: #15803d; }
+.bad { color: #b91c1c; }
+.stats { display: flex; flex-wrap: wrap; gap: 0.4rem 1.5rem; margin: 0.4rem 0 0.8rem; color: var(--muted); }
+.stats strong { color: var(--text); }
+button.danger { background: #b91c1c; }
+.pager { display: flex; align-items: center; gap: 0.6rem; margin: 0.6rem 0; }
+.gather-page { max-width: none; }
