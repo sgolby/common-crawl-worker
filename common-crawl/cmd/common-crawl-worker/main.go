@@ -63,6 +63,10 @@ import (
 // version is bumped by hand, the same way appVersion in the web application is.
 const version = "v1.00.0068"
 
+// defaultUserAgentPlaceholder is the COMMON_CRAWL_USER_AGENT value shipped in
+// .env.example. The worker refuses to start while it is unchanged.
+const defaultUserAgentPlaceholder = "YourSearchBot/1.0 (+https://example.com/bot; crawler@example.com)"
+
 // Defaults. The poll interval is deliberately long: the control API is the
 // normal way work starts, and this is only the backstop for a missed call.
 const (
@@ -434,6 +438,9 @@ func pipelineConfigFromEnv() (pipeline.Config, error) {
 	cfg.UserAgent = strings.TrimSpace(os.Getenv("COMMON_CRAWL_USER_AGENT"))
 	if cfg.UserAgent == "" {
 		return cfg, fmt.Errorf("COMMON_CRAWL_USER_AGENT must be set: Common Crawl asks every client to identify itself with a contact address, e.g. YourSearchBot/1.0 (+https://example.com/bot; crawler@example.com)")
+	}
+	if cfg.UserAgent == defaultUserAgentPlaceholder {
+		return cfg, fmt.Errorf("COMMON_CRAWL_USER_AGENT is still the example value from .env.example: replace it with your own bot name, site and contact address")
 	}
 	if cfg.URLDumpBaseDir == "" {
 		return cfg, fmt.Errorf("no CDX listing root: set COMMON_CRAWL_URL_DUMP_DIR")
